@@ -2794,7 +2794,7 @@
       function serializeSafeJsonForScript(obj) {
         return JSON.stringify(obj)
           .replace(/<\//g, '<\\/')
-          .replace(/<!--/g, '\\u003c!--')
+          .replace(/\x3c!--/g, '\\u003c!--')
           .replace(/\u2028/g, '\\u2028')
           .replace(/\u2029/g, '\\u2029');
       }
@@ -3543,6 +3543,9 @@
             if (r === 1) {
               var prop = proposalBySeat[seat.seat_id];
               if (!prop) {
+                if (trace.status === 'RUNNING') {
+                  return '<td><span class="matrix-btn" style="color:var(--cobalt); border-color:var(--cobalt-border); background:var(--cobalt-tint); cursor:default;"><span>思考立论中…</span><span class="matrix-btn-sub">只读探查</span></span></td>';
+                }
                 return '<td><button type="button" class="matrix-btn" disabled>—</button></td>';
               }
               var elapsed = prop.elapsed_sec ? Number(prop.elapsed_sec).toFixed(1) + 's' : '已立论';
@@ -4133,8 +4136,19 @@
         el['btn-reset-audit-filters'].classList.toggle('hidden', !hasFilter);
 
         if (chunks.length === 0) {
-          el['audit-stream'].innerHTML =
-            '<div class="empty-ledger"><p>当前筛选条件下无匹配记录。可点击「重置筛选」查看完整博弈审计流。</p></div>';
+          if (totalItems === 0 && trace.status === 'RUNNING') {
+            el['audit-stream'].innerHTML =
+              '<div class="empty-ledger" style="border-color:var(--cobalt-border); background:var(--cobalt-tint);">' +
+                '<h3 style="font-size:1.05rem; color:var(--cobalt); margin-bottom:4px;">Round 1 并发盲写立论进行中（' + seats.length + ' 席）</h3>' +
+                '<p style="color:var(--ink-secondary);">各席位正在只读检阅目标工作区并独立撰写初稿，任一席位完成后将立即在此实时流式呈现。当前状态：' + escapeHtml(state.heartbeatMsg || '等待席位回报…') + '</p>' +
+              '</div>';
+          } else if (totalItems === 0) {
+            el['audit-stream'].innerHTML =
+              '<div class="empty-ledger"><p>当前会话暂无已提交的初稿或选票记录（状态：' + escapeHtml((STATUS_META[trace.status] && STATUS_META[trace.status].label) || trace.status) + '）。</p></div>';
+          } else {
+            el['audit-stream'].innerHTML =
+              '<div class="empty-ledger"><p>当前筛选条件下无匹配记录。可点击「重置筛选」查看完整博弈审计流。</p></div>';
+          }
         } else {
           el['audit-stream'].innerHTML = chunks.join('');
         }
@@ -4692,10 +4706,10 @@
         }
         var safeJson = serializeSafeJsonForScript(state.trace);
         var scriptTagRe = new RegExp(
-          '<script\\s+id=["\']council-static-payload["\'][^>]*>[\\s\\S]*?<' + '\\/script>',
+          '\\x3cscript\\s+id=["\']council-static-payload["\'][^>]*>[\\s\\S]*?\\x3c\\/script>',
           'i'
         );
-        var replacement = '<script id="council-static-payload" type="application/json">' + safeJson + '<' + '/script>';
+        var replacement = '\x3cscript id="council-static-payload" type="application/json">' + safeJson + '\x3c/script>';
         var htmlOut = INITIAL_SHELL_HTML.replace(scriptTagRe, function () {
           return replacement;
         });

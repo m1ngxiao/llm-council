@@ -1109,6 +1109,7 @@ class CouncilOrchestrator:
                     "guard_intercepted": guard_intercepted,
                     "dispute_topic": ballot.dispute_topic,
                     "needs_empirical_probe": ballot.needs_empirical_probe,
+                    "record": record.model_dump(mode="json"),
                 },
             )
         )
@@ -1421,52 +1422,50 @@ class CouncilOrchestrator:
             )
             r1_heartbeat = self._make_heartbeat(session_id, 1)
 
-            async def _run_proposal(sid: str) -> tuple[str, InitialProposal, TokenUsage]:
+            async def _run_proposal(sid: str) -> None:
                 prov = self.providers[sid]
                 prev_u = prov.usage.model_copy(deep=True)
                 start_t = time.monotonic()
-                prop = await prov.generate_proposal(
-                    question, workspace_dir, heartbeat=r1_heartbeat
-                )
-                if prop.elapsed_sec <= 0:
-                    prop.elapsed_sec = round(time.monotonic() - start_t, 3)
-                prop.blind_alias = round1_aliases[sid]
-                return (sid, prop, prev_u)
-
-            results = await asyncio.gather(
-                *(_run_proposal(sid) for sid in missing_r1_seats),
-                return_exceptions=True,
-            )
-
-            for sid, res in zip(missing_r1_seats, results):
-                if isinstance(res, BaseException):
+                try:
+                    prop = await prov.generate_proposal(
+                        question, workspace_dir, heartbeat=r1_heartbeat
+                    )
+                except BaseException as exc:
+                    if isinstance(exc, asyncio.CancelledError):
+                        raise
                     await self._emit(
                         CouncilEvent(
                             event_type="error",
                             session_id=session_id,
                             round_num=1,
                             seat_id=sid,
-                            payload={"stage": "round_1_proposal", "error": str(res)},
+                            payload={"stage": "round_1_proposal", "error": str(exc)},
                         )
                     )
-                    continue
-                res_sid, prop, prev_u = res
-                existing_proposals[res_sid] = prop
+                    return
+
+                if prop.elapsed_sec <= 0:
+                    prop.elapsed_sec = round(time.monotonic() - start_t, 3)
+                prop.blind_alias = round1_aliases[sid]
+                existing_proposals[sid] = prop
                 self.storage.save_initial_proposal(session_id, prop)
-                self._sync_seat_usage(session_id, res_sid, prev_u, prop.usage)
+                self._sync_seat_usage(session_id, sid, prev_u, prop.usage)
                 await self._emit(
                     CouncilEvent(
                         event_type="proposal_submitted",
                         session_id=session_id,
                         round_num=1,
-                        seat_id=res_sid,
+                        seat_id=sid,
                         payload={
-                            "seat_id": res_sid,
+                            "seat_id": sid,
                             "blind_alias": prop.blind_alias,
                             "unverified_blockers": list(prop.unverified_blockers),
+                            "proposal": prop.model_dump(mode="json"),
                         },
                     )
                 )
+
+            await asyncio.gather(*(_run_proposal(sid) for sid in missing_r1_seats))
 
             r1_quorum_ok, r1_reason = check_quorum(seat_configs, set(existing_proposals.keys()))
             if not r1_quorum_ok:

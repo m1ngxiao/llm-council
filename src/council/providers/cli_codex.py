@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import time
 from collections.abc import Mapping, Sequence
@@ -134,6 +135,18 @@ def _parse_codex_usage(event: Mapping[str, Any]) -> TokenUsage:
     )
 
 
+def _default_seat_timeout() -> float:
+    raw = os.environ.get("COUNCIL_SEAT_TIMEOUT_SEC", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return 900.0
+
+
 class CodexCliProvider(SeatProvider):
     """Seat provider invoking the official local `codex` CLI binary in read-only sandbox."""
 
@@ -142,8 +155,9 @@ class CodexCliProvider(SeatProvider):
         seat: SeatConfig,
         *,
         binary: str | Sequence[str] = "codex",
-        timeout_sec: float = 300.0,
+        timeout_sec: float | None = None,
         env: Mapping[str, str] | None = None,
+        is_windows: bool | None = None,
     ) -> None:
         super().__init__(seat)
         self._binary_prefix: list[str] = (
@@ -151,8 +165,9 @@ class CodexCliProvider(SeatProvider):
         )
         if not self._binary_prefix:
             raise ValueError("binary must not be empty")
-        self.timeout_sec: float = timeout_sec
+        self.timeout_sec: float = float(timeout_sec) if timeout_sec is not None else _default_seat_timeout()
         self.env: dict[str, str] | None = dict(env) if env is not None else None
+        self.is_windows: bool = (os.name == "nt") if is_windows is None else bool(is_windows)
 
     def build_argv(
         self,
@@ -171,10 +186,20 @@ class CodexCliProvider(SeatProvider):
             if thread_id is not None
             else (self.remote_session_id if use_remote_session else None)
         )
+        # On Windows, Codex Desktop App often writes `[windows] sandbox = "elevated"` and
+        # desktop-only MCP pipes into ~/.codex/config.toml, which stall headless `codex exec`.
+        # Overriding to unelevated restricted-token sandbox + empty mcp_servers keeps read-only
+        # isolation intact while letting shell inspection complete cleanly.
+        win_overrides: list[str] = (
+            ["-c", 'windows.sandbox="unelevated"', "-c", "mcp_servers={}"]
+            if self.is_windows
+            else []
+        )
 
         if resume_id:
             # `codex exec resume` does NOT accept `--sandbox` or `-C` (cwd is passed via subprocess).
-            # Always attach `-m` and `-c model_reasoning_effort=...` to prevent codex#32061 fallback.
+            # Always attach `-m`, `-c model_reasoning_effort=...`, and `-c sandbox_mode="read-only"`
+            # to prevent codex#32061 model fallback and prevent inheriting danger-full-access.
             argv: list[str] = [
                 *self._binary_prefix,
                 "exec",
@@ -183,6 +208,9 @@ class CodexCliProvider(SeatProvider):
                 model_id,
                 "-c",
                 f'model_reasoning_effort="{effort}"',
+                "-c",
+                'sandbox_mode="read-only"',
+                *win_overrides,
                 "--skip-git-repo-check",
             ]
             if schema_file is not None:
@@ -197,6 +225,7 @@ class CodexCliProvider(SeatProvider):
             model_id,
             "-c",
             f'model_reasoning_effort="{effort}"',
+            *win_overrides,
             "--sandbox",
             "read-only",
             "-C",
@@ -238,9 +267,10 @@ class CodexCliProvider(SeatProvider):
         final_text = ""
         turn_usage = TokenUsage()
         last_error_msg: str | None = None
+        saw_turn_completed = False
 
         async def _on_stdout_line(line: str) -> None:
-            nonlocal captured_thread_id, final_text, turn_usage, last_error_msg
+            nonlocal captured_thread_id, final_text, turn_usage, last_error_msg, saw_turn_completed
             stripped = line.strip()
             if not stripped:
                 return
@@ -289,6 +319,7 @@ class CodexCliProvider(SeatProvider):
                 return
 
             if ev_type == "turn.completed":
+                saw_turn_completed = True
                 turn_usage = turn_usage.add(_parse_codex_usage(event))
                 return
 
@@ -320,11 +351,12 @@ class CodexCliProvider(SeatProvider):
 
         elapsed = getattr(proc_res, "elapsed_sec", time.monotonic() - start)
 
-        if proc_res.timed_out:
+        has_completed_turn = saw_turn_completed and bool(final_text.strip())
+        if proc_res.timed_out and not has_completed_turn:
             raise ProviderError(
                 f"CodexCliProvider ({self.seat.seat_id}/{self.seat.model_id}) timed out after {self.timeout_sec}s"
             )
-        if proc_res.exit_code != 0:
+        if proc_res.exit_code != 0 and not has_completed_turn:
             reason = (
                 last_error_msg
                 or proc_res.stderr.strip()

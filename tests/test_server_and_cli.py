@@ -298,6 +298,21 @@ class TestFastApiServer:
         finally:
             storage.close()
 
+    def test_war_room_inline_script_has_no_html_double_escape_tokens(self) -> None:
+        """Guard against HTML5 §13.2.5.27 Script data double escaped state swallowing </script>."""
+        from council.server import load_war_room_html
+
+        html = load_war_room_html()
+        # Extract the main executable inline <script>...</script> body.
+        parts = re.findall(r"<script(?![^>]*\btype=[\"']application/json[\"'])[^>]*>(.*?)</script>", html, re.S | re.I)
+        assert len(parts) == 1, "Expected exactly one executable inline <script> block in war_room.html"
+        js_body = parts[0]
+        assert "<!--" not in js_body, "Literal '<!--' inside <script> triggers HTML5 script escaped state!"
+        assert "-->" not in js_body, "Literal '-->' inside <script> can interfere with HTML5 script tokenization!"
+        assert not re.search(r"<\s*/?\s*script", js_body, re.I), (
+            "Literal '<script' or '</script' inside <script> triggers HTML5 double-escape or premature close!"
+        )
+
     def test_config_get_put_secret_redaction_and_rejection(
         self,
         tmp_path: Path,

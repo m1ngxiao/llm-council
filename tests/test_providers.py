@@ -101,10 +101,16 @@ def test_agy_model_alias_and_build_argv(tmp_path: Path) -> None:
     assert argv_r1[argv_r1.index("--model") + 1] == "claude-opus-5-5"
     assert "--mode=plan" in argv_r1
     assert argv_r1[argv_r1.index("--add-dir") + 1] == str(tmp_path)
-    assert "--disable-slash-commands" in argv_r1
+    assert "--disable-slash-commands" not in argv_r1
     assert "--verbose" not in argv_r1
     assert "--conversation" not in argv_r1
     assert argv_r1[-2:] == ["-p", "Review draft"]
+
+    # Leading '/' prompt is guarded so slash commands cannot expand while keeping --mode=plan active
+    argv_slash = provider.build_argv("/council inspect repo", tmp_path, mode="plan")
+    assert argv_slash[-2] == "-p"
+    assert not argv_slash[-1].lstrip().startswith("/")
+    assert "/council inspect repo" in argv_slash[-1]
 
     # Round 2+ carries --conversation and keeps -p strictly last
     provider.remote_session_id = "conv-abc-123"
@@ -244,6 +250,69 @@ print(json.dumps({{
     return stub_script, log_file
 
 
+async def test_agy_real_v1522_nested_event_stream_json(tmp_path: Path) -> None:
+    """Verify exact agy 1.5.22 stream-json envelope: `event` discriminator + nested `step_update`/`result`."""
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    stub_script = tmp_path / "agy_v1522_stub.py"
+    stub_script.write_text(
+        """
+import json, sys
+print(json.dumps({
+    "event": "init",
+    "conversation_id": "6f1db163-ad84-46c7-80ff-a193ccf25660",
+    "init": {"model": "gemini-4-neon", "cwd": "."},
+}), flush=True)
+print(json.dumps({
+    "event": "step_update",
+    "step_update": {
+        "conversation_id": "6f1db163-ad84-46c7-80ff-a193ccf25660",
+        "step_index": 0,
+        "state": "DONE",
+        "step_type": "user_input",
+    },
+}), flush=True)
+print(json.dumps({
+    "event": "step_update",
+    "step_update": {
+        "conversation_id": "6f1db163-ad84-46c7-80ff-a193ccf25660",
+        "step_index": 1,
+        "state": "ACTIVE",
+        "step_type": "agent_response",
+        "text_delta": "Hello",
+    },
+}), flush=True)
+print(json.dumps({
+    "event": "result",
+    "result": {
+        "conversation_id": "6f1db163-ad84-46c7-80ff-a193ccf25660",
+        "status": "SUCCESS",
+        "response": "# KT Architecture Analysis\\nRecommend hybrid CPU+NPU route.\\n\\n## Unverified Blockers\\n- Need Gerrit repo clone\\n",
+        "usage": {"input_tokens": 11435, "output_tokens": 55, "cache_read_tokens": 2048},
+    },
+}), flush=True)
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+
+    seat = DEFAULT_SEATS["neon"].model_copy(deep=True)
+    provider = AgyCliProvider(seat, binary=[sys.executable, str(stub_script)], output_format="stream-json")
+    hbs: list[tuple[str, str]] = []
+
+    async def on_hb(sid: str, msg: str) -> None:
+        hbs.append((sid, msg))
+
+    prop = await provider.generate_proposal("Evaluate KT architecture", workspace, heartbeat=on_hb)
+    assert provider.remote_session_id == "6f1db163-ad84-46c7-80ff-a193ccf25660"
+    assert "KT Architecture Analysis" in prop.content
+    assert prop.unverified_blockers == ["Need Gerrit repo clone"]
+    assert prop.usage.input_tokens == 11435
+    assert prop.usage.cached_tokens == 2048
+    assert prop.usage.output_tokens == 55
+    assert len(hbs) >= 2
+
+
 async def test_agy_provider_round1_round2_stream_json_and_v1510_immunity(
     tmp_path: Path,
 ) -> None:
@@ -324,7 +393,7 @@ async def test_agy_provider_round1_round2_stream_json_and_v1510_immunity(
     assert r1_argv[r1_argv.index("--model") + 1] == "claude-opus-5-5"
     assert "--mode=plan" in r1_argv
     assert r1_argv[r1_argv.index("--add-dir") + 1] == str(workspace)
-    assert "--disable-slash-commands" in r1_argv
+    assert "--disable-slash-commands" not in r1_argv
     assert "--verbose" not in r1_argv
     assert "--conversation" not in r1_argv
     assert r1_argv[-2] == "-p"
@@ -376,10 +445,10 @@ async def test_agy_provider_json_output_format(tmp_path: Path) -> None:
 
 def test_codex_build_argv_round1_and_resume(tmp_path: Path) -> None:
     seat = DEFAULT_SEATS["sol"].model_copy(deep=True)
-    provider = CodexCliProvider(seat)
+    provider_posix = CodexCliProvider(seat, is_windows=False)
     schema_path = tmp_path / "ballot_schema.json"
 
-    argv_r1 = provider.build_argv("Inspect repo", tmp_path)
+    argv_r1 = provider_posix.build_argv("Inspect repo", tmp_path)
     assert argv_r1 == [
         "codex",
         "exec",
@@ -396,7 +465,7 @@ def test_codex_build_argv_round1_and_resume(tmp_path: Path) -> None:
         "Inspect repo",
     ]
 
-    argv_r1_schema = provider.build_argv("Inspect repo", tmp_path, schema_file=schema_path)
+    argv_r1_schema = provider_posix.build_argv("Inspect repo", tmp_path, schema_file=schema_path)
     assert argv_r1_schema == [
         "codex",
         "exec",
@@ -415,8 +484,8 @@ def test_codex_build_argv_round1_and_resume(tmp_path: Path) -> None:
         "Inspect repo",
     ]
 
-    provider.remote_session_id = "thr_019abc"
-    argv_r2 = provider.build_argv("Vote now", tmp_path, schema_file=schema_path)
+    provider_posix.remote_session_id = "thr_019abc"
+    argv_r2 = provider_posix.build_argv("Vote now", tmp_path, schema_file=schema_path)
     assert argv_r2 == [
         "codex",
         "exec",
@@ -425,6 +494,8 @@ def test_codex_build_argv_round1_and_resume(tmp_path: Path) -> None:
         "gpt-6.2-sol",
         "-c",
         'model_reasoning_effort="high"',
+        "-c",
+        'sandbox_mode="read-only"',
         "--skip-git-repo-check",
         "--output-schema",
         str(schema_path),
@@ -434,6 +505,52 @@ def test_codex_build_argv_round1_and_resume(tmp_path: Path) -> None:
     ]
     assert "--sandbox" not in argv_r2
     assert "-C" not in argv_r2
+
+    # Windows headless safety: forces unelevated restricted-token sandbox + empty mcp_servers
+    provider_win = CodexCliProvider(seat, is_windows=True)
+    win_r1 = provider_win.build_argv("Inspect repo", tmp_path)
+    assert win_r1 == [
+        "codex",
+        "exec",
+        "-m",
+        "gpt-6.2-sol",
+        "-c",
+        'model_reasoning_effort="high"',
+        "-c",
+        'windows.sandbox="unelevated"',
+        "-c",
+        "mcp_servers={}",
+        "--sandbox",
+        "read-only",
+        "-C",
+        str(tmp_path),
+        "--skip-git-repo-check",
+        "--json",
+        "Inspect repo",
+    ]
+    provider_win.remote_session_id = "thr_019win"
+    win_r2 = provider_win.build_argv("Vote now", tmp_path, schema_file=schema_path)
+    assert win_r2 == [
+        "codex",
+        "exec",
+        "resume",
+        "-m",
+        "gpt-6.2-sol",
+        "-c",
+        'model_reasoning_effort="high"',
+        "-c",
+        'sandbox_mode="read-only"',
+        "-c",
+        'windows.sandbox="unelevated"',
+        "-c",
+        "mcp_servers={}",
+        "--skip-git-repo-check",
+        "--output-schema",
+        str(schema_path),
+        "--json",
+        "thr_019win",
+        "Vote now",
+    ]
 
 
 def _write_codex_stub(tmp_path: Path) -> tuple[Path, Path]:
@@ -546,12 +663,14 @@ async def test_codex_provider_round1_and_round2_resume_jsonl(tmp_path: Path) -> 
 
     # Exact Round 1 argv check
     r1 = calls[0]["argv"]
-    assert r1[:11] == [
+    win_extra = ["-c", 'windows.sandbox="unelevated"', "-c", "mcp_servers={}"] if os.name == "nt" else []
+    assert r1[:-1] == [
         "exec",
         "-m",
         "gpt-6.2-sol",
         "-c",
         'model_reasoning_effort="high"',
+        *win_extra,
         "--sandbox",
         "read-only",
         "-C",
@@ -559,25 +678,28 @@ async def test_codex_provider_round1_and_round2_resume_jsonl(tmp_path: Path) -> 
         "--skip-git-repo-check",
         "--json",
     ]
-    assert len(r1) == 12
 
-    # Exact Round 2 resume argv check (NO --sandbox, NO -C, explicit -m and -c, cwd=workspace)
+    # Exact Round 2 resume argv check (NO --sandbox, NO -C, explicit -m, -c effort, -c read-only, cwd=workspace)
     r2 = calls[1]["argv"]
-    assert r2[:7] == [
+    expected_r2_prefix = [
         "exec",
         "resume",
         "-m",
         "gpt-6.2-sol",
         "-c",
         'model_reasoning_effort="high"',
+        "-c",
+        'sandbox_mode="read-only"',
+        *win_extra,
         "--skip-git-repo-check",
     ]
+    assert r2[: len(expected_r2_prefix)] == expected_r2_prefix
     assert "--sandbox" not in r2
     assert "-C" not in r2
-    assert r2[7] == "--output-schema"
+    schema_idx = r2.index("--output-schema")
     assert calls[1]["schema_exists"] is True
-    assert not Path(r2[8]).exists()  # Cleaned up in finally
-    assert r2[9:] == ["--json", "thread-sol-9001", "Review draft_v1"]
+    assert not Path(r2[schema_idx + 1]).exists()  # Cleaned up in finally
+    assert r2[schema_idx + 2 :] == ["--json", "thread-sol-9001", "Review draft_v1"]
     assert Path(calls[1]["cwd"]).resolve() == workspace.resolve()
 
     with pytest.raises(ProviderError):

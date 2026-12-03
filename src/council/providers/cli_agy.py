@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import time
 from collections.abc import Mapping, Sequence
@@ -79,20 +80,54 @@ def _parse_agy_usage(payload: Mapping[str, Any]) -> TokenUsage:
     )
 
 
+def _default_seat_timeout() -> float:
+    raw = os.environ.get("COUNCIL_SEAT_TIMEOUT_SEC", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return 900.0
+
+
+def _unwrap_agy_payload(event: Mapping[str, Any], key: str) -> dict[str, Any]:
+    nested = event.get(key)
+    if isinstance(nested, Mapping):
+        merged = dict(event)
+        merged.update(nested)
+        return merged
+    return dict(event)
+
+
 def _format_step_heartbeat(event: Mapping[str, Any]) -> str:
+    step_obj = _unwrap_agy_payload(event, "step_update")
     for key in ("message", "detail", "summary", "description", "title"):
-        val = event.get(key)
+        val = step_obj.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()[:200]
 
+    step_type = str(step_obj.get("step_type") or "").strip().lower()
+    tool_name = str(step_obj.get("tool") or step_obj.get("tool_name") or "").strip()
+    path_val = str(step_obj.get("path") or step_obj.get("file") or "").strip()
+
+    if tool_name:
+        return f"调用只读工具: {tool_name}" + (f" ({path_val})" if path_val else "")
+    if step_type == "user_input":
+        return "已接收议题，正在规划只读探查步骤"
+    if step_type == "agent_response":
+        return "正在生成技术方案与结构化结论..."
+    if step_type == "thinking":
+        return "深度推理中..."
+
     parts: list[str] = []
-    for key in ("tool", "tool_name", "step", "action", "status"):
-        val = event.get(key)
+    for key in ("step_type", "step", "action", "state", "status"):
+        val = step_obj.get(key)
         if isinstance(val, str) and val.strip():
             parts.append(val.strip())
-    path_val = event.get("path") or event.get("file")
-    if isinstance(path_val, str) and path_val.strip():
-        parts.append(path_val.strip())
+    if path_val:
+        parts.append(path_val)
     if parts:
         return " · ".join(parts)[:200]
     return "正在分析代码与推理..."
@@ -103,10 +138,15 @@ def _extract_response_text(payload: Mapping[str, Any]) -> str:
         val = payload.get(key)
         if isinstance(val, str) and val.strip():
             return val
-    # Some envelopes nest result string under "result"
+    # Some envelopes nest result string or dict under "result"
     res_val = payload.get("result")
     if isinstance(res_val, str) and res_val.strip():
         return res_val
+    if isinstance(res_val, Mapping):
+        for key in ("response", "text", "content"):
+            val = res_val.get(key)
+            if isinstance(val, str) and val.strip():
+                return val
     return ""
 
 
@@ -119,8 +159,9 @@ class AgyCliProvider(SeatProvider):
         *,
         binary: str | Sequence[str] = "agy",
         output_format: Literal["stream-json", "json"] = "stream-json",
-        timeout_sec: float = 300.0,
+        timeout_sec: float | None = None,
         env: Mapping[str, str] | None = None,
+        disable_slash_commands: bool = False,
     ) -> None:
         super().__init__(seat)
         self._binary_prefix: list[str] = (
@@ -129,8 +170,9 @@ class AgyCliProvider(SeatProvider):
         if not self._binary_prefix:
             raise ValueError("binary must not be empty")
         self.output_format: Literal["stream-json", "json"] = output_format
-        self.timeout_sec: float = timeout_sec
+        self.timeout_sec: float = float(timeout_sec) if timeout_sec is not None else _default_seat_timeout()
         self.env: dict[str, str] | None = dict(env) if env is not None else None
+        self.disable_slash_commands: bool = disable_slash_commands
 
     def build_argv(
         self,
@@ -146,6 +188,7 @@ class AgyCliProvider(SeatProvider):
         """Build exact `agy` CLI argv with strict flag order and `-p <prompt>` last."""
         fmt = output_format or self.output_format
         cli_model = resolve_agy_model(self.seat.model_id)
+        safe_prompt = f"议题：\n{prompt}" if prompt.lstrip().startswith("/") else prompt
 
         argv: list[str] = [
             *self._binary_prefix,
@@ -160,7 +203,15 @@ class AgyCliProvider(SeatProvider):
                 f"--mode={mode}",
                 "--add-dir",
                 str(workspace_dir),
-                "--disable-slash-commands",
+            ]
+        )
+        # Note: in agy 1.5.22, --disable-slash-commands disables --mode=plan!
+        # Only pass it when explicitly opted in; leading '/' prompts are guarded via safe_prompt.
+        if self.disable_slash_commands:
+            argv.append("--disable-slash-commands")
+
+        argv.extend(
+            [
                 "--output-format",
                 fmt,
             ]
@@ -178,7 +229,7 @@ class AgyCliProvider(SeatProvider):
             argv.extend(["--conversation", conv_id])
 
         # Strictly NEVER pass --verbose; `-p` and `<prompt>` MUST be the final two elements.
-        argv.extend(["-p", prompt])
+        argv.extend(["-p", safe_prompt])
         return argv
 
     async def _invoke(
@@ -212,9 +263,17 @@ class AgyCliProvider(SeatProvider):
         captured_conv_id: str | None = None
         result_event: dict[str, Any] | None = None
         last_error_msg: str | None = None
+        last_hb_key: str | None = None
+        last_hb_at: float = 0.0
+
+        def _capture_conv(obj: Mapping[str, Any]) -> None:
+            nonlocal captured_conv_id
+            conv = obj.get("conversation_id") or obj.get("session_id")
+            if isinstance(conv, str) and conv.strip():
+                captured_conv_id = conv.strip()
 
         async def _on_stdout_line(line: str) -> None:
-            nonlocal captured_conv_id, result_event, last_error_msg
+            nonlocal result_event, last_error_msg, last_hb_key, last_hb_at
             stripped = line.strip()
             if not stripped:
                 return
@@ -225,32 +284,48 @@ class AgyCliProvider(SeatProvider):
             if not isinstance(event, dict):
                 return
 
-            conv = event.get("conversation_id") or event.get("session_id")
-            if isinstance(conv, str) and conv.strip():
-                captured_conv_id = conv.strip()
+            _capture_conv(event)
+            ev_type = event.get("event") or event.get("type")
 
-            ev_type = event.get("type")
             if ev_type == "init":
+                init_obj = _unwrap_agy_payload(event, "init")
+                _capture_conv(init_obj)
                 short_id = f" ({captured_conv_id[:8]})" if captured_conv_id else ""
                 await self._emit_heartbeat(heartbeat, f"已连接 agy 会话{short_id}")
             elif ev_type in ("step_update", "tool_use", "tool_call", "thinking", "progress"):
-                await self._emit_heartbeat(heartbeat, _format_step_heartbeat(event))
+                step_obj = _unwrap_agy_payload(event, "step_update")
+                _capture_conv(step_obj)
+                hb_msg = _format_step_heartbeat(event)
+                step_idx = step_obj.get("step_index")
+                has_delta = "text_delta" in step_obj
+                now = time.monotonic()
+                hb_key = f"{step_idx}:{hb_msg}"
+                if has_delta and hb_key == last_hb_key and (now - last_hb_at) < 2.0:
+                    return
+                last_hb_key = hb_key
+                last_hb_at = now
+                await self._emit_heartbeat(heartbeat, hb_msg)
             elif ev_type == "result":
-                result_event = event
-                err = event.get("error")
+                res_obj = _unwrap_agy_payload(event, "result")
+                _capture_conv(res_obj)
+                result_event = res_obj
+                err = res_obj.get("error")
                 if err:
                     last_error_msg = str(err)
             elif ev_type == "error":
-                err = event.get("error") or event.get("message")
+                err_obj = _unwrap_agy_payload(event, "error")
+                err = err_obj.get("error") or err_obj.get("message")
                 if err:
                     last_error_msg = str(err)
             elif ev_type is None and any(
                 k in event
-                for k in ("response", "structured_output", "conversation_id", "usage")
+                for k in ("response", "structured_output", "conversation_id", "usage", "result")
             ):
-                # Single-line `--output-format json` response object
-                result_event = event
-                err = event.get("error")
+                # Single-line `--output-format json` response object (flat or nested under "result")
+                res_obj = _unwrap_agy_payload(event, "result")
+                _capture_conv(res_obj)
+                result_event = res_obj
+                err = res_obj.get("error")
                 if err:
                     last_error_msg = str(err)
 
@@ -282,23 +357,21 @@ class AgyCliProvider(SeatProvider):
             try:
                 whole = json.loads(proc_res.stdout.strip())
                 if isinstance(whole, dict):
-                    result_event = whole
-                    conv = whole.get("conversation_id") or whole.get("session_id")
-                    if isinstance(conv, str) and conv.strip():
-                        captured_conv_id = conv.strip()
-                    if whole.get("error"):
-                        last_error_msg = str(whole["error"])
+                    res_obj = _unwrap_agy_payload(whole, "result")
+                    result_event = res_obj
+                    _capture_conv(res_obj)
+                    if res_obj.get("error"):
+                        last_error_msg = str(res_obj["error"])
             except json.JSONDecodeError:
                 try:
                     extracted = extract_json_dict(proc_res.stdout)
                     if any(
                         k in extracted
-                        for k in ("response", "structured_output", "conversation_id", "usage")
+                        for k in ("response", "structured_output", "conversation_id", "usage", "result")
                     ):
-                        result_event = extracted
-                        conv = extracted.get("conversation_id") or extracted.get("session_id")
-                        if isinstance(conv, str) and conv.strip():
-                            captured_conv_id = conv.strip()
+                        res_obj = _unwrap_agy_payload(extracted, "result")
+                        result_event = res_obj
+                        _capture_conv(res_obj)
                 except ValueError:
                     pass
 

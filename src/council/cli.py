@@ -6,6 +6,7 @@ import argparse
 import ast
 import asyncio
 import json
+import os
 import re
 import shutil
 import sys
@@ -62,6 +63,7 @@ _VALUE_FLAGS = frozenset(
         "--workspace",
         "--out-dir",
         "--max-rounds",
+        "--seat-timeout",
         "--host",
         "--port",
         "--config",
@@ -798,16 +800,27 @@ class _DemoSeatProvider(SeatProvider):
 # =============================================================================
 
 
+_LAST_HEARTBEAT_BY_SEAT: dict[str, str] = {}
+
+
 def _print_cli_event(event: CouncilEvent) -> None:
     """Render concise real-time progress lines for headless CLI execution."""
     et = event.event_type
     p = event.payload
     if et == "session_started":
+        _LAST_HEARTBEAT_BY_SEAT.clear()
         _safe_print(
             f"[START] 会话 {event.session_id} | 预设={p.get('preset')} | 席位={','.join(p.get('seats', []))}"
         )
     elif et == "round_started":
+        _LAST_HEARTBEAT_BY_SEAT.clear()
         _safe_print(f"\n--- Round {event.round_num} ({p.get('stage', '')}) ---")
+    elif et == "seat_heartbeat":
+        sid = event.seat_id or "seat"
+        msg = str(p.get("message") or "").strip()
+        if msg and _LAST_HEARTBEAT_BY_SEAT.get(sid) != msg:
+            _LAST_HEARTBEAT_BY_SEAT[sid] = msg
+            _safe_print(f"  [LIVE] {sid}: {msg}")
     elif et == "proposal_submitted":
         _safe_print(f"  [PROPOSAL] {event.seat_id} ({p.get('blind_alias', '')}) 已提交盲写初稿")
     elif et == "guard_intercepted":
@@ -1277,6 +1290,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--workspace", default=".", help="目标代码仓库目录（默认当前目录）")
     p_run.add_argument("--out-dir", default=None, help="导出归档目录（默认 <workspace>/.council/<session_id>）")
     p_run.add_argument("--max-rounds", type=int, default=6, help="最大审议轮数（默认 6）")
+    p_run.add_argument("--seat-timeout", type=float, default=None, help="单席位单轮超时秒数（默认 900）")
     p_run.add_argument("--host", default="127.0.0.1", help="Web 战情室监听地址（默认 127.0.0.1）")
     p_run.add_argument("--port", type=int, default=7860, help="Web 战情室端口（默认 7860）")
     p_run.add_argument("--no-browser", action="store_true", help="启动 --ui 时不自动弹出浏览器")
@@ -1288,6 +1302,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_resume.add_argument("--workspace", default=".", help="目标代码仓库目录")
     p_resume.add_argument("--out-dir", default=None, help="导出归档目录")
     p_resume.add_argument("--max-rounds", type=int, default=6, help="最大审议轮数（默认 6）")
+    p_resume.add_argument("--seat-timeout", type=float, default=None, help="单席位单轮超时秒数（默认 900）")
     p_resume.add_argument("--config", default=None, help="指定 providers.toml 配置文件路径")
 
     # council ui
@@ -1399,6 +1414,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if cmd == "run":
+        if getattr(args, "seat_timeout", None) is not None and args.seat_timeout > 0:
+            os.environ["COUNCIL_SEAT_TIMEOUT_SEC"] = str(args.seat_timeout)
         ws = Path(args.workspace).resolve()
         out_path = Path(args.out_dir) if args.out_dir else None
         cfg_path = Path(args.config) if args.config else None
@@ -1441,6 +1458,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if cmd == "resume":
+        if getattr(args, "seat_timeout", None) is not None and args.seat_timeout > 0:
+            os.environ["COUNCIL_SEAT_TIMEOUT_SEC"] = str(args.seat_timeout)
         ws = Path(args.workspace).resolve()
         out_path = Path(args.out_dir) if args.out_dir else None
         cfg_path = Path(args.config) if args.config else None
