@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.env
+providers.local.toml
+*.db
+*.db-wal
+*.db-shm
+.council/
+dist/
+build/
+*.egg-info/
+demo_verify/
