@@ -2592,38 +2592,13 @@
       /* Capture clean template shell before any runtime DOM mutations for isomorphic offline export */
       var INITIAL_SHELL_HTML = '<!DOCTYPE html>\n' + document.documentElement.outerHTML;
 
-      /* Built-in fallback metadata matching src/council/config.py */
-      var FALLBACK_PRESETS = {
-        'daily-core': {
-          name: 'daily-core',
-          label: '日常核心档 (3 席)',
-          description: '可维护性与清晰度优先：Neon + Opus + Sol',
-          seat_ids: ['neon', 'opus', 'sol'],
-          pareto_bias: 'maintainability_first'
-        },
-        'deep-systems': {
-          name: 'deep-systems',
-          label: '底层攻坚档 (4 席)',
-          description: '吞吐与事务严密性优先：日常档 + Astra',
-          seat_ids: ['neon', 'opus', 'sol', 'astra'],
-          pareto_bias: 'performance_rigor_first'
-        },
-        'architecture-5': {
-          name: 'architecture-5',
-          label: '满贯架构档 (5 席)',
-          description: '跨模块长期稳健性优先：攻坚档 + Carbon',
-          seat_ids: ['neon', 'opus', 'sol', 'astra', 'carbon'],
-          pareto_bias: 'long_horizon_cohesion'
-        }
-      };
-
-      var FALLBACK_SEATS = {
-        neon: { seat_id: 'neon', display_name: 'Gemini 4 Neon', channel: 'agy', model_id: 'gemini-4-neon' },
-        opus: { seat_id: 'opus', display_name: 'Claude Opus 5.5', channel: 'agy', model_id: 'claude-opus-5.5' },
-        sol: { seat_id: 'sol', display_name: 'GPT-6.2 Sol', channel: 'codex', model_id: 'gpt-6.2-sol' },
-        astra: { seat_id: 'astra', display_name: 'GPT-6.2 Astra', channel: 'codex', model_id: 'gpt-6.2-astra' },
-        carbon: { seat_id: 'carbon', display_name: 'Gemini 4 Carbon', channel: 'agy', model_id: 'gemini-4-carbon' }
-      };
+      /* Shared by the live page and single-file offline exports. */
+      var defaults = /*COUNCIL_DEFAULTS*/{};
+      var FALLBACK_PRESETS = defaults.presets || {};
+      var FALLBACK_SEATS = defaults.seats || {};
+      var CODEX_EXAMPLES = Object.values(FALLBACK_SEATS)
+        .filter(function (seat) { return seat.channel === 'codex'; })
+        .map(function (seat) { return seat.model_id; }).join(', ');
 
       var GREEK_NAMES = ['Alpha', 'Beta', 'Gamma', 'Delta', 'Epsilon', 'Zeta', 'Eta', 'Theta'];
 
@@ -3071,7 +3046,10 @@
           }
         }
         (trace.seats || []).forEach(function (s) { ensure(s.seat_id, s); });
-        (trace.proposals || []).forEach(function (p) { ensure(p.seat_id, { model_id: p.model_id }); });
+        // A proposal can predate a model change on resume. Keep the runtime seat authoritative.
+        (trace.proposals || []).forEach(function (p) {
+          if (!map[p.seat_id]) ensure(p.seat_id, { model_id: p.model_id, display_name: p.model_id });
+        });
         (trace.ballots || []).forEach(function (b) { ensure(b.seat_id, null); });
         return order.map(function (id, idx) {
           var item = map[id];
@@ -3890,7 +3868,7 @@
                     '<div class="ballot-identity">' +
                       '<span class="alias-tag">' + escapeHtml(blindLabel) + '</span>' +
                       (!state.blindMode
-                        ? '<span class="real-model-tag">' + escapeHtml((seatInfo && seatInfo.display_name) || prop.model_id) + ' · ' + escapeHtml(prop.model_id) + '</span>'
+                        ? '<span class="real-model-tag">' + escapeHtml((seatInfo && seatInfo.model_id === prop.model_id && seatInfo.display_name) || prop.seat_id) + ' · ' + escapeHtml(prop.model_id) + '</span>'
                         : '') +
                       '<span class="seal">盲写立论</span>' +
                     '</div>' +
@@ -4797,7 +4775,7 @@
 
       function renderLaunchFormOptions() {
         var presets = (state.configData && state.configData.presets) || FALLBACK_PRESETS;
-        var keys = ['daily-core', 'deep-systems', 'architecture-5'];
+        var keys = Object.keys(presets);
         el['preset-pills'].innerHTML = keys.map(function (k) {
           var p = presets[k] || FALLBACK_PRESETS[k];
           var selected = state.selectedPreset === k;
@@ -4809,16 +4787,8 @@
           );
         }).join('');
 
-        var seatCatalog = (state.configData && state.configData.default_seats) || FALLBACK_SEATS;
+        var seatCatalog = (state.configData && state.configData.seat_catalog) || FALLBACK_SEATS;
         var seatIds = Object.keys(seatCatalog);
-        /* Also include HTTP provider models */
-        var provList = (state.configData && state.configData.providers) || [];
-        provList.forEach(function (prov) {
-          (prov.models || []).forEach(function (m) {
-            var sid = prov.name + ':' + m;
-            if (seatIds.indexOf(sid) === -1) seatIds.push(sid);
-          });
-        });
 
         el['custom-seats-chips'].innerHTML = seatIds.map(function (sid) {
           var meta = seatCatalog[sid];
@@ -4874,7 +4844,7 @@
                   '<input type="number" class="form-input mono" data-prov-field="timeout_sec" value="' + escapeHtml(String(p.timeout_sec || 120)) + '" min="10" max="600"></div>' +
               '</div>' +
               '<div class="form-field"><label class="form-label">可用模型列表（逗号分隔）</label>' +
-                '<input type="text" class="form-input mono" data-prov-field="models" value="' + escapeHtml((p.models || []).join(', ')) + '" placeholder="gpt-6.2-astra, gpt-6.2-sol"></div>' +
+                '<input type="text" class="form-input mono" data-prov-field="models" value="' + escapeHtml((p.models || []).join(', ')) + '" placeholder="' + escapeHtml(CODEX_EXAMPLES) + '"></div>' +
             '</div>'
           );
         }).join('');
@@ -4948,8 +4918,8 @@
           if (data[k] && typeof data[k] === 'object') {
             items.push({
               name: '本机 CLI · ' + k,
-              ok: Boolean(data[k].available || data[k].ok || data[k].installed),
-              detail: data[k].version || data[k].path || data[k].error || data[k].message || ''
+              ok: Boolean(data[k].available || data[k].ok),
+              detail: data[k].detail || data[k].version || data[k].path || data[k].error || data[k].message || ''
             });
           }
         });
@@ -4958,7 +4928,7 @@
           httpList.forEach(function (hp) {
             items.push({
               name: 'HTTP · ' + (hp.name || 'relay'),
-              ok: Boolean(hp.reachable || hp.available || hp.ok || hp.api_key_present),
+              ok: Boolean(hp.available || hp.ok),
               detail: (hp.base_url ? hp.base_url + ' · ' : '') +
                 (hp.api_key_present === false ? '缺少环境变量 ' + (hp.api_key_env || '') : (hp.detail || hp.status || '已配置'))
             });
@@ -4981,11 +4951,11 @@
         if (Array.isArray(availSeats) && availSeats.length > 0) {
           html +=
             '<div class="structured-section">' +
-              '<div class="section-subhead"><span>可用参会席位</span><span class="mono">' + availSeats.length + ' 席</span></div>' +
+              '<div class="section-subhead"><span>通道就绪的席位（未验证远端推理）</span><span class="mono">' + availSeats.length + ' 席</span></div>' +
               '<div style="display:flex; flex-wrap:wrap; gap:6px;">' +
                 availSeats.map(function (s) {
                   var label = typeof s === 'string' ? s : (s.display_name || s.seat_id || s.model_id);
-                  return '<span class="seal mono">' + escapeHtml(label) + '</span>';
+                  return '<span class="seal mono" title="' + escapeHtml(s.reason || '') + '">' + escapeHtml(label) + '</span>';
                 }).join('') +
               '</div>' +
             '</div>';

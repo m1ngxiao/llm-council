@@ -117,9 +117,9 @@ DEFAULT_SEATS: dict[str, SeatConfig] = {
     ),
     "astra": SeatConfig(
         seat_id="astra",
-        display_name="GPT-6.2 Astra",
+        display_name="GPT-6.3 Astra",
         channel=ChannelType.CODEX,
-        model_id="gpt-6.2-astra",
+        model_id="gpt-6.3-astra",
         effort="high",
         role_title="攻坚级底层存储、并发锁与硬核算法架构席",
         is_auditor=True,
@@ -245,19 +245,17 @@ def resolve_seats(
     seen: set[str] = set()
     for sid in ids:
         sid_clean = sid.strip()
-        if not sid_clean or sid_clean in seen:
+        if not sid_clean:
             continue
-        if sid_clean in catalog:
-            seats.append(catalog[sid_clean].model_copy(deep=True))
-            seen.add(sid_clean)
-            continue
-        # Allow selecting built-in seats by model_id as convenience
-        matched = next((s for s in catalog.values() if s.model_id == sid_clean), None)
-        if matched is not None:
+        # A seat and its model alias must never produce two votes.
+        matched = catalog.get(sid_clean)
+        if matched is None:
+            matched = next((s for s in catalog.values() if s.model_id == sid_clean), None)
+        if matched is None:
+            raise ValueError(f"Unknown seat identifier: {sid_clean}")
+        if matched.seat_id not in seen:
             seats.append(matched.model_copy(deep=True))
             seen.add(matched.seat_id)
-            continue
-        raise ValueError(f"Unknown seat identifier: {sid_clean}")
 
     if not seats:
         raise ValueError("At least one council seat must be selected")
@@ -293,4 +291,5 @@ def to_sanitized_dict(cfg: CouncilConfig) -> dict[str, Any]:
         "custom_seats": [s.model_dump(mode="json") for s in cfg.custom_seats],
         "presets": {k: v.model_dump(mode="json") for k, v in PRESETS.items()},
         "default_seats": {k: v.model_dump(mode="json") for k, v in DEFAULT_SEATS.items()},
+        "seat_catalog": {k: v.model_dump(mode="json") for k, v in get_all_seat_catalog(cfg).items()},
     }

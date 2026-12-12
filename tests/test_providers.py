@@ -16,6 +16,7 @@ from council.config import (
     DEFAULT_SEATS,
     HttpProviderConfig,
     SeatConfig,
+    resolve_seats,
 )
 from council.providers import (
     AGY_MODEL_ALIASES,
@@ -37,6 +38,35 @@ from council.schemas import (
     ProbeAuditResult,
     Verdict,
 )
+
+
+@pytest.mark.parametrize("preset", ["deep-systems", "architecture-5"])
+def test_astra_route_is_explicit_on_first_turn_and_resume(tmp_path: Path, preset: str) -> None:
+    seats, _ = resolve_seats(preset)
+    astra = next(s for s in seats if s.seat_id == "astra")
+    assert astra.display_name == "GPT-6.3 Astra"
+    assert next(s for s in seats if s.seat_id == "sol").model_id == "gpt-6.2-sol"
+    provider = create_provider(astra)
+    assert isinstance(provider, CodexCliProvider)
+    for thread in (None, "test-thread"):
+        argv = provider.build_argv("test", tmp_path, thread_id=thread)
+        assert ("resume" in argv) == bool(thread)
+        assert argv[argv.index("-m") + 1] == "gpt-6.3-astra"
+        assert 'model_reasoning_effort="high"' in argv
+
+
+def test_seat_aliases_deduplicate_without_merging_independent_routes() -> None:
+    model = DEFAULT_SEATS["astra"].model_id
+    relay = HttpProviderConfig(
+        name="relay", base_url="https://example.test", api_key_env="RELAY_KEY", models=[model]
+    )
+    for ids in (["astra", model], [model, "astra"], [model, model]):
+        seats, _ = resolve_seats(
+            custom_seat_ids=[*ids, f"relay:{model}"], cfg=CouncilConfig(providers=[relay])
+        )
+        assert [s.seat_id for s in seats] == ["astra", f"relay:{model}"]
+    daily, _ = resolve_seats("daily-core")
+    assert [s.seat_id for s in daily] == ["neon", "opus", "sol"]
 
 
 def _sample_ballot_dict(verdict: str = "APPROVE") -> dict[str, Any]:

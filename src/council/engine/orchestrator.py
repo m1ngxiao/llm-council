@@ -1966,11 +1966,14 @@ class CouncilOrchestrator:
         if trace.status in terminal_states:
             return trace
 
-        # Restore remote_session_id and cumulative token usage onto active providers.
+        # Usage belongs to the seat, but remote threads belong to a specific model and channel.
         for seat_info in trace.seats:
             if seat_info.seat_id in self.providers:
                 prov = self.providers[seat_info.seat_id]
-                if seat_info.remote_session_id and not prov.remote_session_id:
+                seat = self.seats[seat_info.seat_id]
+                if seat_info.model_id != seat.model_id or seat_info.cli_type != seat.channel.value:
+                    prov.remote_session_id = None
+                elif seat_info.remote_session_id and not prov.remote_session_id:
                     try:
                         prov.remote_session_id = seat_info.remote_session_id
                     except AttributeError:

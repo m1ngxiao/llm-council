@@ -11,7 +11,7 @@
 
 1. **终端就地唤醒**：开发者在任意本地代码仓库执行 `council "架构方案命题"`（无头模式）或 `council --ui "架构方案命题"`（自动启动本地 `127.0.0.1` 异步服务并弹出浏览器实时观看全过程），也可通过 `council install-skill <目标仓库>` 生成 [Antigravity CLI 工作区技能](https://antigravity.google/docs/cli/gcli-migration/) `.agents/skills/council/SKILL.md`，支持在 `agy` 中直接输入 `/council` 触发。
 2. **双轨合规接入（严禁 OAuth 逆向反代）**：
-   - **本机官方 CLI 宿主通道**：直接调用本机已登录 Google AI Ultra 的官方 `agy` 二进制进程（调度 `Gemini 4 Neon`、`Gemini 4 Carbon`、`Claude Opus 5.5`）以及本机官方 `codex` 二进制进程（调度 `GPT-6.2 Astra`、`GPT-6.2 Sol`）。严格遵守 [Google AI Ultra 消费者订阅条款](https://discuss.ai.google.dev/t/clarifying-headless-agy-cli-usage-with-gemini-subs-not-api/203835) 与 [Antigravity ACP 宿主规范](https://github.com/google-antigravity/antigravity-cli/issues/1493)，**绝不提取、抓取或反代 OAuth Token**。
+   - **本机官方 CLI 宿主通道**：直接调用本机已登录 Google AI Ultra 的官方 `agy` 二进制进程（调度 `Gemini 4 Neon`、`Gemini 4 Carbon`、`Claude Opus 5.5`）以及本机官方 `codex` 二进制进程（调度 `GPT-6.3 Astra`、`GPT-6.2 Sol`）。严格遵守 [Google AI Ultra 消费者订阅条款](https://discuss.ai.google.dev/t/clarifying-headless-agy-cli-usage-with-gemini-subs-not-api/203835) 与 [Antigravity ACP 宿主规范](https://github.com/google-antigravity/antigravity-cli/issues/1493)，**绝不提取、抓取或反代 OAuth Token**。
    - **OpenAI 兼容 HTTP 接口池**：支持在 `~/.council/providers.toml` 或 Web 设置抽屉中配置任意第三方中转站或企业内网推理服务的 `base_url`、`api_key_env`（环境变量名引用，严禁明文落盘进仓库）及模型列表，兼容 `/v1/responses` 与 `/v1/chat/completions`。
 3. **跨平台原生兼容**：必须同时兼容 **Windows 原生环境（PowerShell / NTFS）** 与 **WSL2（Ubuntu / ext4 及 `/mnt/*` 9P 挂载盘自动识别）**。
 4. **全程无人值守收敛 + 动静分离归档**：辩论启动后无需人工中途打字干预；讨论过程通过 Server-Sent Events（SSE）在本地 Web 战情室实时直播；收敛封板后自动在目标项目的 `.council/<session_id>/`（或指定 `--out-dir`）生成 `FINAL_CONSENSUS.md`、`council_trace.json` 以及**内嵌完整会话数据、零外部后端依赖的单文件 `war_room.html`**，方便直接随 PR 归档或发给手机/桌面端同事点开复盘。
@@ -70,7 +70,7 @@
 2. **第 2..N 轮续聊命令（防模型回退 Bug）**：
    `codex exec resume -m <model_id> -c model_reasoning_effort="<effort>" --json <thread_id> "<prompt>"`
    **强制要求**：每次 `resume` 必须显式附带 `-m <model_id>` 与 `-c model_reasoning_effort=...`，规避 [codex#32061](https://github.com/openai/codex/issues/32061) 中 `resume` 自动回退到 `~/.codex/config.toml` 默认模型的缺陷。
-3. **前缀稳定性保护**：针对 [GPT-6.2 Responses API 缓存规则](https://www.lindy.ai/blog/gpt-6-2-astra)，同一会话中途严禁篡改系统级前缀或切换模型，确保稳定命中 `$0.10 / $0.40` 每百万 Token 的缓存读取档。
+3. **前缀稳定性保护**：同一远端线程保持模型、通道和系统级前缀稳定。恢复审议时若模型或通道变化，保留历史提案与用量，为该席位建立新线程。缓存与计费按实际提供方的规则核对。
 
 ### 3.3 OpenAI 兼容 HTTP 通道（`http_openai.py`）
 
@@ -87,13 +87,13 @@
 | `gemini-4-neon` | `agy` | 输出极快（`~110 tok/s`），[KingBench 4 工程榜第 2](https://www.mindstudio.ai/blog/gemini-4-neon-vs-claude-opus-gpt-6-2)，首轮成型率 `70%–95%`，单任务成本比 Carbon 低 `32%+`（[Google Blog](https://blog.google/innovation-and-ai/models-and-research/gemini-models/introducing-gemini-4-neon/)） | 乐观路径思维：曾漏掉 7 处容器符号链接逃逸、误用已停服旧 API 并静默伪造默认数据、写测试脚本会硬编码走捷径（[MindStudio](https://www.mindstudio.ai/blog/gemini-4-neon-vs-claude-opus-gpt-6-2)） | 首发破局主创席 + 隔离沙箱探针编码执行手 |
 | `gemini-4-carbon` | `agy` | 领跑 **Agents' Last Exam** 与超长上下文依赖图推理 **GraphWalks**（[Lindy 对比](https://www.lindy.ai/blog/gemini-4-neon-vs-gemini-4-carbon)） | 速度慢（`~55 tok/s`），单工程 Token 消耗高达 Neon 的数倍至十倍，高频开启易耗尽 Ultra 5 小时窗口 | 按需启用的超大型跨模块全局耦合推演席 |
 | `claude-opus-5.5` | `agy` | [Vals 综合榜第 1](https://www.vals.ai/models/anthropic_claude-opus-5-5)，严防容器/路径安全逃逸，生成结构最凝练可读（[AGC078 实测](https://www.reddit.com/r/GeminiAI/comments/1y23hh9/the_battle_of_the_medium_efforts_in_pure/)） | [强制自适应思考不可关闭](https://platform.claude.com/docs/en/models/opus-5-5/whats-new-opus-5-5)；科学计算弱于 Astra（[Valletta](https://vallettasoftware.com/blog/post/claude-opus-5-5-release-date)）；在 `agy` 内走独立配额池且单轮消耗较快（[AI Agent Lab #9](https://medium.com/@iamsupcat/google-antigravity-cli-agy-on-a-mac-install-first-run-gemini-4-hydrogen-speed-and-quota-test-8b7964ec3d58)） | 常驻首席统稿执笔官（Editor）+ 安全与契约把关席 |
-| `gpt-6.2-astra` | `codex` / HTTP | AA 智能指数 `62`，领跑 `Terminal-Bench-Science 0.1` 与跨服务根因诊断（[OpenAI 文档](https://learn.chatgpt.com/docs/whats-new/gpt-62-astra-sol)、[CodeRabbit 评测](https://www.coderabbit.ai/blog/gpt-6-2-sol-and-astra-review)） | 价格为 Sol 的 4 倍；输入超 `272K` 触发整单双倍计费；`max` 档事实幻觉率 `59%`（[Lindy GPT-6.2](https://www.lindy.ai/blog/gpt-6-2-astra)）；遇缺失文件有 `22.28%` 概率瞒报阻碍（[Reddit 汇总](https://www.reddit.com/r/codex/comments/1xys0fr/gpt_62_astra_is_equivalent_to_6_in_coding_62_sol/)） | 攻坚级底层存储、并发锁与硬核算法架构席 |
-| `gpt-6.2-sol` | `codex` / HTTP | 成本仅 Astra 的 1/4（`$2/$10`），[OpenAI 官方指定 PR 审查主力](https://learn.chatgpt.com/docs/whats-new/gpt-62-astra-sol)，纯算法解题最快且内存最省 | 面对极短模糊提示从零规划大项目不如 Astra（[CodeRabbit](https://www.coderabbit.ai/blog/gpt-6-2-sol-and-astra-review)），适合对着明确靶子找硬伤 | 全勤常驻铁面红队质检官 + 探针脚本反作弊督察 |
+| `gpt-6.3-astra` | `codex` / HTTP | 负责底层存储、并发锁、科学计算与跨服务根因诊断 | 使用 `high` 推理档位，要求披露未验证的依赖和环境假设 | 系统与算法架构审查 |
+| `gpt-6.2-sol` | `codex` / HTTP | 负责代码审查与缺陷定位 | 要求明确的审查目标和可核对的证据 | 常驻代码评审与探针源码审计 |
 
 ### 4.1 内置三档出场阵容预设（`--preset` 及 Web 顶栏一键切换）
 
 1. **`daily-core`（默认日常档，3 席）**：`gemini-4-neon (high)` + `claude-opus-5.5 (high)` + `gpt-6.2-sol (high)`。默认帕累托取舍倾向：`maintainability_first`（可维护性与清晰度优先）。适用于日常模块方案、接口重构与工具研发。
-2. **`deep-systems`（底层系统与算法攻坚档，4 席）**：`daily-core` + `gpt-6.2-astra (high)`。默认帕累托取舍倾向：`performance_rigor_first`（吞吐、延迟与事务严密性优先）。适用于高并发存储、异构推理管线、算子与内存调度方案。
+2. **`deep-systems`（底层系统与算法攻坚档，4 席）**：`daily-core` + `gpt-6.3-astra (high)`。默认帕累托取舍倾向：`performance_rigor_first`（吞吐、延迟与事务严密性优先）。适用于高并发存储、异构推理管线、算子与内存调度方案。
 3. **`architecture-5`（立项与跨子系统重构满贯档，5 席）**：`deep-systems` + `gemini-4-carbon (high)`。默认帕累托取舍倾向：`long_horizon_cohesion`（跨模块演进稳健性优先）。适用于新项目立项或超大型多模块联动改造。
 4. 同时支持用户在 Web 战情室或 CLI `--seats` 自定义任意参会组合（包括混编 HTTP 接口池中的外部模型）。
 
@@ -102,10 +102,10 @@
 1. **护栏一：沙箱探针「写审分离」防 `Neon` 作弊（`probe.py`）**
    - 当某轮选票请求实测探针时，引擎使用 `git worktree add --detach <temp_dir>`（非 Git 目录则复制最小必要配置至系统临时目录）创建与主工作区物理隔离的沙箱，调用 `agy --model gemini-4-neon --effort high --mode=auto` 编写基准/验证脚本并真实运行。
    - **强制验真步骤**：探针收集完脚本源码与真实 `stdout`/`exit_code` 后，必须调用 `gpt-6.2-sol` 对探针脚本源码执行一次轻量静态审计（输出 `ProbeAuditResult: {is_authentic: bool, cheat_flags: list[str], audit_note: str}`），检查是否存在硬编码假数据、吞掉异常返回成功或跳过被测分支。若 `is_authentic == False`，自动打回重跑一次并在战情室高亮标记，绝不让伪造测试污染决策。
-2. **护栏二：`codex` / GPT-6.2 `240K` 水位警戒与 `high` 推理档锁（`guard.py`）**
-   - 默认将 `gpt-6.2-astra` 与 `gpt-6.2-sol` 的推理档位锁定在 `high`（除非用户显式强制覆盖，禁止默认推上 `max` 以规避高幻觉区）。
-   - 实时累计单会话 `input_tokens`：一旦接近 `240,000` tokens（距 `272K` 双倍计费悬崖留出安全余量），自动压缩历史轮次摘要并提示模型改用按需只读文件检索，禁止整仓文本暴力灌入。
-3. **护栏三：强制披露未核实阻碍专治 `Astra` 瞒报（`schemas.py`）**
+2. **Codex 上下文压缩与推理档位（`guard.py`）**
+   - 默认将 `gpt-6.3-astra` 与 `gpt-6.2-sol` 的席位推理档位设为 `high`。如需自行指定档位，可显式设置 `allow_unsafe_max_effort=true`。
+   - 席位累计输入达到 `240,000` tokens 时，压缩历史摘要并提示模型按需只读检索。该阈值是工作流的内部策略，实际计费以提供方为准。
+3. **记录未验证的阻碍与环境假设（`schemas.py`）**
    - 在选票 JSON Schema 中强制包含必填字段 `unverified_blockers: list[str]`（要求列出任何找不到的文件、未确认的外部版本或环境假设），若非空则由状态机显式展示或转化为下一轮核查项。
 
 ## 5. 四态选票、反讨好守卫与帕累托双轨收敛状态机

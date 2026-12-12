@@ -23,25 +23,25 @@
 
 ## 五模型能力边界与默认席位分工
 
-`llm-council` 的默认席位角色与防坑护栏均直接依据五款模型的实测工程边界编码落地：
+内置席位由 `src/council/config.py` 中的 `DEFAULT_SEATS` 定义。下表列出各席位的职责和使用约束。
 
 | 席位 ID | 模型 ID | 归属通道 | 核心强项与主战场 | 需代码级设防的短板 | 默认席位角色 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `neon` | `gemini-4-neon` | `agy` | 输出极快（`~110 tok/s`），首轮成型率高，单任务成本低 | 乐观路径思维、写基准脚本时存在硬编码捷径或静默伪造数据倾向 | 首发破局主创席 + 隔离沙箱探针编码执行手 |
 | `carbon` | `gemini-4-carbon` | `agy` | 超长上下文跨模块依赖图推理（GraphWalks / ALE）领先 | 速度较慢（`~55 tok/s`），单任务 Token 消耗高，易挤占 Ultra 窗口 | 按需启用的超大型跨模块全局耦合推演席 |
 | `opus` | `claude-opus-5.5` | `agy` | 架构凝练度、接口契约严谨性与路径/容器安全把关最强 | 强制自适应思考，独立配额池消耗较快 | 常驻首席统稿执笔官（Editor）+ 安全与契约把关席 |
-| `astra` | `gpt-6.2-astra` | `codex` / HTTP | 底层存储、并发锁、科学计算与跨服务根因诊断能力突出 | 价格为 Sol 的 4 倍；超 `272K` 触发双倍计费；`max` 档幻觉率偏高；遇缺文件有瞒报倾向 | 攻坚级底层存储、并发锁与硬核算法架构席 |
-| `sol` | `gpt-6.2-sol` | `codex` / HTTP | 成本仅 Astra 的 1/4，PR 级红队代码审查与缺陷定位精准高效 | 面对极短模糊提示从零规划大项目弱于 Astra，擅长对着明确靶子找硬伤 | 全勤常驻铁面红队质检官 + 探针脚本反作弊督察 |
+| `astra` | `gpt-6.3-astra` | `codex` / HTTP | 底层存储、并发锁、科学计算与跨服务根因诊断 | 默认使用 `high`，明确记录未验证的依赖和环境假设 | 系统与算法架构审查 |
+| `sol` | `gpt-6.2-sol` | `codex` / HTTP | 代码审查与缺陷定位 | 需要明确的审查目标和可核对的证据 | 常驻代码评审与探针源码审计 |
 
 ### 引擎内置三条物理防坑护栏
 
 1. **护栏一：隔离沙箱探针「写审分离」防 `Neon` 作弊（`engine/probe.py`）**
    - 当任一席位请求实测探针时，引擎通过 `git worktree add --detach <temp_dir>`（非 Git 仓库自动降级为最小安全目录拷贝）在与主工作区物理隔离的沙箱中由 `gemini-4-neon` 编写并真实运行验证脚本，结束后强制 `worktree remove --force` + `prune` 清理，主仓库 `git status` 零污染。
    - **强制验真**：采集源码、命令、退出码与真实 `stdout` 后，必须交由 `gpt-6.2-sol` 执行静态反作弊审计（输出 `ProbeAuditResult`）。一旦判定 `is_authentic=false`（硬编码假指标、裸 `except` 吞异常或跳过被测分支），自动携带作弊标记打回重跑 1 次并在战情室高亮标红。
-2. **护栏二：`codex` / GPT-6.2 `240K` 水位警戒与 `high` 推理档锁（`engine/guard.py`）**
-   - 默认将 `gpt-6.2-astra` 与 `gpt-6.2-sol` 的推理档位锁定在 `high`（除非显式设置 `allow_unsafe_max_effort=true`），避开 `max` 档高幻觉区。
-   - 实时追踪累计 `input_tokens`，逼近 `240,000` tokens（距 `272K` 双倍计费悬崖留出安全缓冲）时自动压缩历史轮次摘要，并指示模型改用按需只读文件检索，禁止整仓暴力灌入。
-3. **护栏三：强制披露未核实阻碍专治 `Astra` 瞒报（`schemas.py`）**
+2. **Codex 上下文压缩与推理档位（`engine/guard.py`）**
+   - 默认将 `gpt-6.3-astra` 与 `gpt-6.2-sol` 的席位推理档位设为 `high`。如需自行指定档位，可显式设置 `allow_unsafe_max_effort=true`。
+   - 席位累计输入达到 `240,000` tokens 时，压缩历史摘要并提示模型按需只读检索。该阈值是工作流的内部策略，实际计费以提供方为准。
+3. **记录未验证的阻碍与环境假设（`schemas.py`）**
    - 四态选票 JSON Schema 强制必填 `unverified_blockers: list[str]`，任何缺失文件、未确认外部版本或环境假设均须显式暴露，由状态机汇总展示并传递到后续轮次逐项核查。
 
 ---
@@ -91,7 +91,7 @@ council --ui "高并发异步任务队列存储引擎选型" --preset deep-syste
 council run "高并发异步任务队列存储引擎选型" --ui --preset deep-systems --max-rounds 6
 
 # 5. 自定义参会席位（支持混编 HTTP 中转模型）
-council "微服务网关限流算法设计" --seats neon,opus,sol,corp-relay:gpt-6.2-astra --out-dir ./adr_out
+council "微服务网关限流算法设计" --seats neon,opus,sol,corp-relay:gpt-6.3-astra --out-dir ./adr_out
 
 # 6. 打开常驻 Web 战情室工作台（浏览历史会话、发起新审议、配置中转站、切换帕累托分支）
 council ui --workspace . --host 127.0.0.1 --port 7860
@@ -119,7 +119,7 @@ name = "corp-relay"
 base_url = "https://your-relay.example.com/v1"
 api_key_env = "CORP_RELAY_API_KEY"
 wire_api = "responses"            # 可选: "responses" | "chat_completions"
-models = ["gpt-6.2-astra", "gpt-6.2-sol"]
+models = ["gpt-6.3-astra", "gpt-6.2-sol"]
 timeout_sec = 120.0
 
 [[providers]]
@@ -145,7 +145,7 @@ export CORP_RELAY_API_KEY="sk-your-key-here"
 
 ### 2. `~/.codex/config.toml`（官方 `codex` CLI 接入第三方中转站示例）
 
-当通过本机官方 `codex` CLI 调度 `gpt-6.2-astra` / `gpt-6.2-sol` 且需要使用中转站时，可参考如下配置：
+当通过本机官方 `codex` CLI 调度 `gpt-6.3-astra` / `gpt-6.2-sol` 且需要使用中转站时，可参考如下配置：
 
 ```toml
 model = "gpt-6.2-sol"
@@ -159,7 +159,9 @@ env_key = "CODEX_RELAY_API_KEY"
 wire_api = "responses"
 ```
 
-> `llm-council` 在每一轮 `codex exec resume` 时都会显式附带 `-m <model_id>` 与 `-c model_reasoning_effort="high"`，确保不会因上游默认配置发生模型回退。
+> `llm-council` 在首轮和续轮均显式传入 `-m <model_id>` 和推理档位。仅在模型与通道一致时恢复原线程。模型升级后，续跑会保留历史提案和用量，并为变化的席位新建线程。
+>
+> `council doctor` 通过 `codex debug models --bundled` 核对本机内置目录。目录仅说明客户端收录情况，远端路由与账号权限需要单独验证。
 
 ---
 

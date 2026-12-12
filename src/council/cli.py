@@ -1070,7 +1070,7 @@ def _format_doctor_report(diag: dict[str, Any]) -> str:
             f"{'HTTP 中转池':<22} | {'[NONE]':<8} | 未配置 ~/.council/providers.toml（可选）"
         )
 
-    lines.extend(["", "可用参会席位："])
+    lines.extend(["", "通道就绪的席位（未验证远端推理）："])
     avail = diag.get("available_seats") or []
     if avail:
         for seat in avail:
@@ -1100,7 +1100,7 @@ def _format_doctor_report(diag: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-SKILL_MD_TEMPLATE = """---
+SKILL_MD_TEMPLATE = f"""---
 name: council
 description: Invoke llm-council to run multi-model blind architecture deliberation, SycophancyGuard audit, isolated sandbox empirical probes, and Pareto ADR convergence on the current repository.
 ---
@@ -1119,7 +1119,7 @@ description: Invoke llm-council to run multi-model blind architecture deliberati
    ```bash
    council "<用户的架构方案命题>" --ui --preset daily-core --workspace .
    ```
-3. **底层存储/并发/算法攻坚档（4 席，加入 GPT-6.2 Astra）**：
+3. **底层存储/并发/算法攻坚档（4 席，加入 {DEFAULT_SEATS["astra"].display_name}）**：
    ```bash
    council "<用户的架构方案命题>" --preset deep-systems --workspace .
    ```

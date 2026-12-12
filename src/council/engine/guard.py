@@ -5,12 +5,13 @@ from __future__ import annotations
 import re
 from typing import Sequence
 
-from council.config import SeatConfig
+from council.config import DEFAULT_SEATS, SeatConfig
 from council.schemas import Ballot, Verdict
 
-# Guardrail 2: Models whose reasoning effort must stay locked at "high" by default
-# to avoid the high-hallucination "max" tier.
-LOCKED_EFFORT_MODELS: frozenset[str] = frozenset({"gpt-6.2-astra", "gpt-6.2-sol"})
+# Apply the same policy when a relay uses a built-in model under a different seat ID.
+LOCKED_EFFORT_MODELS: frozenset[str] = frozenset(
+    DEFAULT_SEATS[sid].model_id for sid in ("astra", "sol")
+)
 LOCKED_DEFAULT_EFFORT: str = "high"
 DEFAULT_TOKEN_WATERMARK: int = 240_000
 
@@ -138,7 +139,7 @@ class SycophancyGuard:
 
 
 class ContextWatermarkGuard:
-    """Guardrail 2: Locks GPT-6.2 Astra/Sol to high effort and guards the 240K token watermark."""
+    """Enforce the Astra/Sol effort policy and monitor the input token watermark."""
 
     TOKEN_WATERMARK: int = DEFAULT_TOKEN_WATERMARK
     LOCKED_MODELS: frozenset[str] = LOCKED_EFFORT_MODELS
@@ -148,7 +149,7 @@ class ContextWatermarkGuard:
 
     @classmethod
     def enforce_seat_effort(cls, seat: SeatConfig) -> SeatConfig:
-        """Lock gpt-6.2-astra and gpt-6.2-sol effort to 'high' unless allow_unsafe_max_effort is True."""
+        """Keep the configured Astra and Sol models at high effort unless explicitly overridden."""
         enforced = seat.model_copy(deep=True)
         normalized_model = enforced.model_id.strip().lower()
         if normalized_model in cls.LOCKED_MODELS and not enforced.allow_unsafe_max_effort:
@@ -195,7 +196,7 @@ class ContextWatermarkGuard:
         return (
             f"【ContextWatermarkGuard 水位压缩摘要 | seat={seat_id} | "
             f"watermark={self.token_watermark:,} tokens】\n"
-            "当前会话累计输入已逼近 240K 安全水位线（规避 272K 双倍计费悬崖）。"
+            "当前会话累计输入已达到设定的上下文压缩阈值。"
             "历史讨论已压缩为以下要点：\n"
             f"{body}\n\n"
             "【上下文检索指令 / On-Demand Read-Only Lookup Directive】\n"

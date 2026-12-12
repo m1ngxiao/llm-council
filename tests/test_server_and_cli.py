@@ -291,6 +291,14 @@ class TestFastApiServer:
                 assert resp.status_code == 200
                 assert "text/html" in resp.headers["content-type"]
                 assert 'id="council-static-payload"' in resp.text
+                defaults_line = next(
+                    line for line in resp.text.splitlines() if line.strip().startswith("var defaults = ")
+                )
+                defaults = json.loads(defaults_line.split(" = ", 1)[1].removesuffix(";"))
+                config = client.get("/api/config").json()
+                assert defaults["seats"] == config["default_seats"] == config["seat_catalog"]
+                assert defaults["presets"] == config["presets"]
+                assert defaults["seats"]["astra"]["model_id"] == "gpt-6.3-astra"
                 # Live API mode must ship with an empty static payload tag.
                 match = _STATIC_PAYLOAD_RE.search(resp.text)
                 assert match is not None
@@ -334,6 +342,10 @@ class TestFastApiServer:
                 put_payload = {
                     "default_preset": "deep-systems",
                     "api_key": secret_value,
+                    "custom_seats": [{
+                        "seat_id": "astra", "display_name": "Local Astra",
+                        "model_id": "private-test-model", "channel": "codex",
+                    }],
                     "providers": [
                         {
                             "name": "corp-relay",
@@ -343,7 +355,7 @@ class TestFastApiServer:
                             "secret": secret_value,
                             "token": secret_value,
                             "wire_api": "responses",
-                            "models": ["gpt-6.2-sol", "gpt-6.2-astra"],
+                            "models": ["gpt-6.2-sol", "gpt-6.3-astra"],
                             "timeout_sec": 90,
                         }
                     ],
@@ -364,6 +376,10 @@ class TestFastApiServer:
                 assert secret_value not in get_resp.text
                 data = get_resp.json()
                 assert data["default_preset"] == "deep-systems"
+                assert data["seat_catalog"]["astra"]["model_id"] == "private-test-model"
+                assert data["default_seats"]["astra"]["model_id"] == "gpt-6.3-astra"
+                assert data["seat_catalog"]["corp-relay:gpt-6.3-astra"]["channel"] == "http"
+                assert "private-test-model" not in client.get("/").text
                 assert len(data["providers"]) == 1
                 prov = data["providers"][0]
                 assert prov["api_key_env"] == "TEST_RELAY_SECRET"
@@ -743,6 +759,8 @@ class TestCliCommands:
         html_text = html_path.read_text(encoding="utf-8")
         embedded = _extract_embedded_war_room_payload(html_text)
         assert embedded["session_id"] == trace.session_id
+        assert next(s for s in embedded["seats"] if s["seat_id"] == "astra")["model_id"] == "gpt-6.3-astra"
+        assert "/*COUNCIL_DEFAULTS*/" not in html_text
         assert embedded["probes"][0]["metrics"]["sqlite_wal_ops_per_sec"] == probe.metrics["sqlite_wal_ops_per_sec"]
 
         # Verify FINAL_CONSENSUS.md includes Flip Trigger and both branches
@@ -845,6 +863,7 @@ class TestCliCommands:
         assert "name: council" in frontmatter
         assert "description:" in frontmatter
         assert "/council" in parts[2]
+        assert "GPT-6.3 Astra" in parts[2]
         assert "FINAL_CONSENSUS.md" in parts[2]
 
     def test_cli_shorthand_run_headless_with_mock_providers(

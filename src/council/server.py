@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import os
 import re
 import shutil
@@ -20,7 +21,6 @@ from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from council.config import (
-    DEFAULT_SEATS,
     PRESETS,
     CouncilConfig,
     HttpProviderConfig,
@@ -41,9 +41,7 @@ from council.schemas import (
     SeatRuntimeInfo,
     SessionStatus,
 )
-from council.storage import CouncilStorage
-
-WAR_ROOM_TEMPLATE_PATH = Path(__file__).resolve().parent / "ui" / "war_room.html"
+from council.storage import WAR_ROOM_TEMPLATE_PATH, CouncilStorage, load_war_room_html
 
 _SECRET_FIELD_NAMES = frozenset({"api_key", "secret", "token", "access_token", "password"})
 _TERMINAL_SSE_EVENTS = frozenset({"session_completed", "quorum_paused"})
@@ -73,13 +71,6 @@ def _invoke_provider_factory(
         return factory(seat)
     except (TypeError, ValueError):
         return factory(seat, cfg)
-
-
-def load_war_room_html() -> str:
-    """Load the isomorphic single-file War Room HTML template from disk."""
-    if not WAR_ROOM_TEMPLATE_PATH.exists():
-        raise FileNotFoundError(f"War Room template not found: {WAR_ROOM_TEMPLATE_PATH}")
-    return WAR_ROOM_TEMPLATE_PATH.read_text(encoding="utf-8")
 
 
 def normalize_agy_model_id(raw_model_id: str) -> str | None:
@@ -248,45 +239,63 @@ async def _probe_codex_cli(
     which_fn: WhichFn = shutil.which,
     timeout_sec: float = 10.0,
 ) -> dict[str, Any]:
-    """Probe local `codex --version`."""
+    """Check the CLI and its offline catalog, without inferring provider access."""
     binary = which_fn("codex")
+    info: dict[str, Any] = {
+        "available": False,
+        "ok": False,
+        "installed": bool(binary),
+        "path": binary,
+        "version": "",
+        "canonical_models": [],
+        "bundled_catalog_available": False,
+        "remote_verified": False,
+    }
     if not binary:
-        return {
-            "available": False,
-            "ok": False,
-            "installed": False,
-            "path": None,
-            "version": "",
-            "canonical_models": [],
-            "detail": "未在 PATH 中找到 codex 可执行文件",
-        }
+        info["detail"] = "未在 PATH 中找到 codex 可执行文件"
+        return info
 
     try:
         res = await process_runner([binary, "--version"], timeout_sec=timeout_sec)
-    except OSError as exc:
-        return {
-            "available": False,
-            "ok": False,
-            "installed": True,
-            "path": binary,
-            "version": "",
-            "canonical_models": [],
-            "detail": f"执行 codex 失败: {exc}",
-        }
+    except OSError:
+        info["detail"] = "无法执行 codex --version"
+        return info
 
     version_str = _first_non_empty_line(res.stdout) or _first_non_empty_line(res.stderr)
-    available = bool(not res.timed_out and res.exit_code == 0 and version_str)
-    canonical_models = ["gpt-6.2-astra", "gpt-6.2-sol"] if available else []
+    if res.timed_out or res.exit_code != 0 or not version_str:
+        info["detail"] = "codex 版本检查超时" if res.timed_out else "codex 版本检查失败"
+        return info
+    info.update(available=True, ok=True, version=version_str)
 
-    return {
-        "available": available,
-        "ok": available,
-        "installed": True,
-        "path": binary,
-        "version": version_str,
-        "canonical_models": canonical_models,
-        "detail": version_str if available else (f"timed out" if res.timed_out else f"exit_code={res.exit_code}"),
-    }
+    # Older CLIs may lack this command. Never return catalog prompts or CLI error output.
+    catalog_detail = "内置目录不可用"
+    try:
+        result = await process_runner(
+            [binary, "debug", "models", "--bundled"], timeout_sec=timeout_sec
+        )
+        if result.timed_out:
+            catalog_detail = "内置目录读取超时"
+        elif result.exit_code == 0:
+            payload = json.loads(result.stdout)
+            rows = payload.get("models") if isinstance(payload, dict) else payload
+            if isinstance(rows, list):
+                slugs = (
+                    row["slug"].strip()
+                    for row in rows
+                    if isinstance(row, dict) and isinstance(row.get("slug"), str)
+                )
+                info["canonical_models"] = list(dict.fromkeys(slug for slug in slugs if slug))
+            if info["canonical_models"]:
+                info["bundled_catalog_available"] = True
+                catalog_detail = f"内置目录共 {len(info['canonical_models'])} 个模型"
+            else:
+                catalog_detail = "内置目录无有效模型"
+    except OSError:
+        pass
+    except json.JSONDecodeError:
+        catalog_detail = "内置目录格式无法识别"
+    info["detail"] = f"{version_str} · 本地 CLI 就绪 · {catalog_detail} · 远端未验证"
+    return info
 
 
 async def _probe_single_http_provider(
@@ -398,6 +407,17 @@ async def run_doctor_diagnostics(
     agy_canonical = set(agy_info.get("canonical_models") or [])
 
     catalog = get_all_seat_catalog(cfg)
+    # Expose just the models configured for Council, including custom seat overrides.
+    codex_ids = {s.model_id for s in catalog.values() if s.channel == ChannelType.CODEX}
+    codex_info["canonical_models"] = [
+        model for model in codex_info["canonical_models"] if model in codex_ids
+    ]
+    bundled = None
+    if codex_info["bundled_catalog_available"]:
+        bundled = set(codex_info["canonical_models"])
+        unlisted = sorted(codex_ids - bundled)
+        if unlisted:
+            codex_info["detail"] += " · 内置目录未列出 " + ", ".join(unlisted)
     available_seats: list[dict[str, Any]] = []
     unavailable_seats: list[dict[str, Any]] = []
 
@@ -413,11 +433,16 @@ async def run_doctor_diagnostics(
             else:
                 reason = f"agy models 未列出 {seat.model_id}"
         elif seat.channel == ChannelType.CODEX:
-            if codex_info["available"]:
-                seat_ready = True
-                reason = "codex CLI 就绪"
-            else:
+            # A custom relay may serve additional models. Catalog membership is advisory.
+            seat_ready = codex_info["available"]
+            if not seat_ready:
                 reason = codex_info["detail"]
+            elif bundled is None:
+                reason = "codex CLI 就绪 · 内置目录无法核对 · 远端未验证"
+            elif seat.model_id in bundled:
+                reason = "codex CLI 就绪 · 内置目录已收录 · 远端未验证"
+            else:
+                reason = "codex CLI 就绪 · 内置目录未收录 · 远端未验证"
         elif seat.channel == ChannelType.HTTP:
             hp = http_by_name.get(seat.provider_name or "")
             if hp is None:
@@ -437,6 +462,9 @@ async def run_doctor_diagnostics(
             "available": seat_ready,
             "reason": reason,
         }
+        if seat.channel == ChannelType.CODEX:
+            entry["in_bundled_catalog"] = seat.model_id in bundled if bundled is not None else None
+            entry["remote_verified"] = codex_info["remote_verified"]
         if seat_ready:
             available_seats.append(entry)
         else:

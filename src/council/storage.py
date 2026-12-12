@@ -17,6 +17,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from council.config import DEFAULT_SEATS, PRESETS
 from council.schemas import (
     Ballot,
     ConvergenceOutcome,
@@ -37,7 +38,7 @@ from council.schemas import (
 )
 
 DEFAULT_RUNTIME_CACHE_DIR = Path.home() / ".cache" / "llm-council" / "runtime"
-_DEFAULT_WAR_ROOM_TEMPLATE_PATH = Path(__file__).resolve().parent / "ui" / "war_room.html"
+WAR_ROOM_TEMPLATE_PATH = Path(__file__).resolve().parent / "ui" / "war_room.html"
 _MINIMAL_WAR_ROOM_TEMPLATE = """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -397,10 +398,22 @@ def render_static_war_room_html(template_html: str, trace: SessionTrace) -> str:
     return f"{template_html}\n{injected_tag}\n"
 
 
+def load_war_room_html() -> str:
+    """Embed only built-in defaults, never a user's provider settings, in the shared shell."""
+    template = WAR_ROOM_TEMPLATE_PATH.read_text(encoding="utf-8")
+    defaults = {
+        "seats": {k: v.model_dump(mode="json") for k, v in DEFAULT_SEATS.items()},
+        "presets": {k: v.model_dump(mode="json") for k, v in PRESETS.items()},
+    }
+    data = json.dumps(defaults, ensure_ascii=False).replace("<", "\\u003c")
+    return template.replace("/*COUNCIL_DEFAULTS*/{}", data, 1)
+
+
 def _load_default_war_room_template() -> str:
-    if _DEFAULT_WAR_ROOM_TEMPLATE_PATH.exists():
-        return _DEFAULT_WAR_ROOM_TEMPLATE_PATH.read_text(encoding="utf-8")
-    return _MINIMAL_WAR_ROOM_TEMPLATE
+    try:
+        return load_war_room_html()
+    except FileNotFoundError:
+        return _MINIMAL_WAR_ROOM_TEMPLATE
 
 
 class CouncilStorage:

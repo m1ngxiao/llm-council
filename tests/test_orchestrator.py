@@ -21,6 +21,7 @@ from council.engine.orchestrator import (
 from council.engine.probe import HeartbeatCallback, ProviderProtocol
 from council.schemas import (
     Ballot,
+    ChannelType,
     CouncilEvent,
     InitialProposal,
     OutcomeType,
@@ -690,6 +691,48 @@ class TestCouncilOrchestratorE2E:
         assert len(neon_b.ballot_prompts) == 1
         assert len(opus_b.ballot_prompts) == 1
         assert len(sol_b.ballot_prompts) == 2
+
+    @pytest.mark.parametrize(
+        ("previous_route", "initial_thread", "expected_thread"),
+        [
+            ({}, None, "old-thread"),
+            ({"model_id": "legacy-test-model"}, None, None),
+            ({"model_id": "legacy-test-model"}, "old-thread", None),
+            ({"channel": ChannelType.HTTP}, None, None),
+        ],
+    )
+    async def test_resume_only_reuses_threads_for_the_same_model_and_channel(
+        self,
+        tmp_path: Path,
+        previous_route: dict[str, Any],
+        initial_thread: str | None,
+        expected_thread: str | None,
+    ) -> None:
+        storage = InMemoryStorage()
+        current = DEFAULT_SEATS["astra"]
+        old = ScriptedSeatProvider(current.model_copy(update=previous_route))
+        old.remote_session_id = "old-thread"
+        paused = await CouncilOrchestrator([old], storage=storage).run_session(
+            question="Resume after changing the seat route",
+            workspace_dir=tmp_path,
+        )
+        assert paused.status == SessionStatus.PAUSED_QUORUM_FAILURE
+        assert len(paused.proposals) == 1
+
+        new = ScriptedSeatProvider(current, ballot_responses=[_ballot(Verdict.APPROVE)])
+        new.remote_session_id = initial_thread
+        resumed = await CouncilOrchestrator([new], storage=storage).resume_session(paused.session_id)
+
+        assert resumed.status == SessionStatus.CONVERGED_UNANIMOUS
+        assert resumed.proposals == paused.proposals
+        assert not new.proposal_calls
+        runtime = resumed.seats[0]
+        assert runtime.model_id == current.model_id
+        assert runtime.cli_type == current.channel.value
+        assert runtime.remote_session_id == new.remote_session_id == expected_thread
+        assert runtime.usage == paused.seats[0].usage.add(
+            TokenUsage(input_tokens=1800, cached_tokens=1400, output_tokens=280)
+        )
 
     async def test_effort_lock_and_240k_watermark_compression_in_orchestrator(
         self, tmp_path: Path
