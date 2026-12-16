@@ -139,6 +139,8 @@ class ForgePipelineConfig(BaseModel):
     qa_effort: str = "max"
     max_fix_loops: int = Field(default=3, ge=1, le=10)
     pause_on_pareto: bool = False
+    pause_after_stage1: bool = False
+    pause_after_blueprint: bool = False
     deepseek_routes: list[DeepSeekRouteConfig] = Field(
         default_factory=lambda: [r.model_copy(deep=True) for r in DEFAULT_DEEPSEEK_ROUTES]
     )

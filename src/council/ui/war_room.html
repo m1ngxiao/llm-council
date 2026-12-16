@@ -2653,6 +2653,8 @@
         MAX_ROUNDS_REACHED: { label: '达最大轮次上限', cls: 'seal-amber' },
         PAUSED_QUORUM_FAILURE: { label: '法定人数不足暂停', cls: 'seal-crimson' },
         PAUSED_PARETO_APPROVAL: { label: '待人工拍板帕累托路线', cls: 'seal-amber' },
+        PAUSED_STAGE1_APPROVAL: { label: '待人工审批架构方案', cls: 'seal-amber' },
+        PAUSED_BLUEPRINT_APPROVAL: { label: '待人工审批施工蓝图', cls: 'seal-amber' },
         FORGE_COMPLETED: { label: '四阶段研发验收通过', cls: 'seal-verdigris' },
         FAILED: { label: '执行异常中断', cls: 'seal-crimson' }
       };
@@ -2703,6 +2705,8 @@
         'qa_tamper_reverted',
         'qa_verdict_submitted',
         'forge_paused_pareto',
+        'forge_paused_stage1',
+        'forge_paused_blueprint',
         'forge_completed',
         'forge_applied',
         'error'
@@ -3888,7 +3892,8 @@
         var curStage = forge.current_stage || 'STAGE1_COUNCIL';
         var stageOrder = ['STAGE1_COUNCIL', 'STAGE2_BLUEPRINT', 'STAGE3_CODING', 'STAGE4_QA', 'COMPLETED'];
         var curIdx = stageOrder.indexOf(curStage);
-        if (curStage === 'PAUSED_PARETO') curIdx = 0;
+        if (curStage === 'PAUSED_PARETO' || curStage === 'PAUSED_STAGE1') curIdx = 0;
+        if (curStage === 'PAUSED_BLUEPRINT') curIdx = 1;
 
         var stagesMeta = [
           { key: 'STAGE1_COUNCIL', idx: 0, title: 'Stage 1 · 三巨头盲审', sub: 'Carbon High + Astra Max + Opus High' },
@@ -3899,7 +3904,9 @@
 
         var stepCards = stagesMeta.map(function (st) {
           var isDone = curStage === 'COMPLETED' || (curIdx > st.idx);
-          var isActive = curStage === st.key || (st.idx === 0 && curStage === 'PAUSED_PARETO');
+          var isActive = curStage === st.key ||
+            (st.idx === 0 && (curStage === 'PAUSED_PARETO' || curStage === 'PAUSED_STAGE1')) ||
+            (st.idx === 1 && curStage === 'PAUSED_BLUEPRINT');
           var badgeCls = isDone ? 'seal-verdigris' : (isActive ? 'seal-cobalt' : '');
           var badgeText = isDone ? '已完成' : (isActive ? '执行中' : '待执行');
           if (curStage === 'FAILED' && st.idx === Math.max(0, curIdx)) {
@@ -5517,9 +5524,11 @@
             break;
 
           case 'forge_paused_pareto':
+          case 'forge_paused_stage1':
+          case 'forge_paused_blueprint':
             state.heartbeatActive = false;
-            state.heartbeatMsg = payload.message || '等待人工选定帕累托路线后继续编码';
-            showToast('Stage 1 出现帕累托双路线分歧，等待拍板', 'amber');
+            state.heartbeatMsg = payload.message || '等待人工阶段审批后继续执行';
+            showToast(payload.message || '阶段已完成，等待人工审批', 'amber');
             closeEventSource();
             scheduleAuthoritativeRefetch(sid, 150);
             break;

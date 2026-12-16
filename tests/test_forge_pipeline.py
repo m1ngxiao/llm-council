@@ -962,3 +962,171 @@ def test_cli_forge_and_apply_commands(tmp_path: Path, monkeypatch: pytest.Monkey
     )
     assert rc_apply == 0
     assert "ValueError" in (repo / "src" / "calc.py").read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_three_gate_progressive_approval_and_blueprint_feedback(tmp_path: Path) -> None:
+    repo = tmp_path / "three_gate_repo"
+    _init_git_repo(repo)
+    out_dir = tmp_path / "three_gate_out"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    storage = CouncilStorage(out_dir / "forge-3gate-01.db")
+
+    try:
+        seats, bias = resolve_seats("trinity-max")
+        arch_seat, qa_seat = build_forge_auxiliary_seats(CouncilConfig())
+
+        def _make_orch() -> ForgePipelineOrchestrator:
+            return ForgePipelineOrchestrator(
+                review_providers=[_ScriptedForgeSeatProvider(s) for s in seats],
+                architect_provider=_ScriptedForgeSeatProvider(arch_seat),
+                coder_provider=_ScriptedDeepSeekCoder(),
+                qa_provider=_ScriptedForgeSeatProvider(qa_seat),
+                storage=storage,
+                worktree_root=tmp_path / "three_gate_wt",
+            )
+
+        # Gate 1: Pause right after Stage 1 blind council
+        t1 = await _make_orch().run_pipeline(
+            question="三道门禁逐级审批测试",
+            workspace_dir=repo,
+            preset="trinity-max",
+            pareto_bias=bias,
+            pause_after_stage1=True,
+            pause_after_blueprint=True,
+            session_id="forge-3gate-01",
+            out_dir=out_dir,
+        )
+        assert t1.status == SessionStatus.PAUSED_STAGE1_APPROVAL
+        assert t1.forge is not None
+        assert t1.forge.current_stage == PipelineStage.PAUSED_STAGE1
+        assert len(t1.forge.blueprint_versions) == 0
+        assert len(t1.forge.coding_iterations) == 0
+        assert (out_dir / "FINAL_CONSENSUS.md").exists()
+
+        # Gate 2: Resume -> inherits pause_after_blueprint=True -> compiles blueprint v1 and pauses
+        t2 = await _make_orch().run_pipeline(
+            question="三道门禁逐级审批测试",
+            workspace_dir=repo,
+            preset="trinity-max",
+            pareto_bias=bias,
+            session_id="forge-3gate-01",
+            out_dir=out_dir,
+            resuming=True,
+        )
+        assert t2.status == SessionStatus.PAUSED_BLUEPRINT_APPROVAL
+        assert t2.forge is not None
+        assert t2.forge.current_stage == PipelineStage.PAUSED_BLUEPRINT
+        assert len(t2.forge.blueprint_versions) == 1
+        assert len(t2.forge.coding_iterations) == 0
+        assert (out_dir / "IMPLEMENTATION_BLUEPRINT.json").exists()
+
+        # Gate 2b: User requests blueprint revision and inspects v2 before coding
+        t2b = await _make_orch().run_pipeline(
+            question="三道门禁逐级审批测试",
+            workspace_dir=repo,
+            preset="trinity-max",
+            pareto_bias=bias,
+            pause_after_blueprint=True,
+            blueprint_feedback="补充除零异常消息前缀约定",
+            session_id="forge-3gate-01",
+            out_dir=out_dir,
+            resuming=True,
+        )
+        assert t2b.status == SessionStatus.PAUSED_BLUEPRINT_APPROVAL
+        assert t2b.forge is not None
+        assert len(t2b.forge.blueprint_versions) == 2
+        assert len(t2b.forge.coding_iterations) == 0
+
+        # Gate 3: User approves v2 blueprint -> runs Stage 3 <-> Stage 4 to FORGE_COMPLETED
+        t3 = await _make_orch().run_pipeline(
+            question="三道门禁逐级审批测试",
+            workspace_dir=repo,
+            preset="trinity-max",
+            pareto_bias=bias,
+            session_id="forge-3gate-01",
+            out_dir=out_dir,
+            resuming=True,
+        )
+        assert t3.status == SessionStatus.FORGE_COMPLETED
+        assert t3.forge is not None
+        assert t3.forge.current_stage == PipelineStage.COMPLETED
+        assert len(t3.forge.blueprint_versions) == 2
+        assert len(t3.forge.coding_iterations) >= 1
+        assert (out_dir / "implementation.diff").exists()
+    finally:
+        storage.close()
+
+
+def test_skill_install_and_attachment_extractor(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+    import zipfile
+
+    skill_repo = tmp_path / "skill_target"
+    skill_repo.mkdir()
+    skill_md = cli.install_skill_command(skill_repo)
+    extractor = skill_md.parent / "scripts" / "extract_attachments.py"
+    assert skill_md.exists()
+    assert extractor.exists()
+
+    # Create a synthetic .pptx with slide text, table, speaker note, and embedded PNG
+    sample_pptx = tmp_path / "架构设计方案.pptx"
+    with zipfile.ZipFile(sample_pptx, "w") as zf:
+        zf.writestr(
+            "ppt/slides/slide1.xml",
+            """<?xml version="1.0" encoding="UTF-8"?>
+            <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                   xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+              <p:cSld><p:spTree>
+                <p:sp><p:txBody><a:p><a:r><a:t>核心网关高可用设计</a:t></a:r></a:p></p:txBody></p:sp>
+                <a:tbl>
+                  <a:tr><a:tc><a:txBody><a:p><a:r><a:t>模块</a:t></a:r></a:p></a:txBody></a:tc>
+                        <a:tc><a:txBody><a:p><a:r><a:t>QPS目标</a:t></a:r></a:p></a:txBody></a:tc></a:tr>
+                  <a:tr><a:tc><a:txBody><a:p><a:r><a:t>AuthGateway</a:t></a:r></a:p></a:txBody></a:tc>
+                        <a:tc><a:txBody><a:p><a:r><a:t>50000</a:t></a:r></a:p></a:txBody></a:tc></a:tr>
+                </a:tbl>
+              </p:spTree></p:cSld>
+            </p:sld>""",
+        )
+        zf.writestr(
+            "ppt/notesSlides/notesSlide1.xml",
+            """<?xml version="1.0" encoding="UTF-8"?>
+            <p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                     xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+              <p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>重点核查双活切换延迟</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld>
+            </p:notes>""",
+        )
+        zf.writestr("ppt/media/image1.png", b"\x89PNG\r\n\x1a\nfake")
+
+    sample_zip = tmp_path / "sdk_bundle.zip"
+    with zipfile.ZipFile(sample_zip, "w") as zf:
+        zf.writestr("sdk/client.py", "def connect(): return True\n")
+
+    inputs_dir = tmp_path / ".council" / "inputs"
+    res = subprocess.run(
+        [sys.executable, str(extractor), "--out-dir", str(inputs_dir), str(sample_pptx), str(sample_zip)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "[VISUAL_INSPECT_NEEDED]" in res.stdout
+    pptx_md = (inputs_dir / "架构设计方案_pptx.md").read_text(encoding="utf-8")
+    assert "核心网关高可用设计" in pptx_md
+    assert "AuthGateway" in pptx_md
+    assert "重点核查双活切换延迟" in pptx_md
+    assert (inputs_dir / "架构设计方案_media" / "image1.png").exists()
+    assert (inputs_dir / "sdk_bundle_unzipped" / "sdk" / "client.py").exists()
+    assert (inputs_dir / "ATTACHMENTS_INDEX.md").exists()
+
+    # Verify Zip-Slip path traversal is rejected
+    evil_zip = tmp_path / "evil.zip"
+    with zipfile.ZipFile(evil_zip, "w") as zf:
+        zf.writestr("../../escaped.txt", "boom")
+    bad = subprocess.run(
+        [sys.executable, str(extractor), "--out-dir", str(inputs_dir), str(evil_zip)],
+        capture_output=True,
+        text=True,
+    )
+    assert bad.returncode != 0
+    assert not (tmp_path / "escaped.txt").exists()

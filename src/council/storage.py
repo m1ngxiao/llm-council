@@ -179,6 +179,8 @@ CREATE TABLE IF NOT EXISTS forge_runs (
     qa_effort TEXT NOT NULL DEFAULT 'max',
     max_fix_loops INTEGER NOT NULL DEFAULT 3,
     pause_on_pareto INTEGER NOT NULL DEFAULT 0,
+    pause_after_stage1 INTEGER NOT NULL DEFAULT 0,
+    pause_after_blueprint INTEGER NOT NULL DEFAULT 0,
     worktree_dir TEXT NOT NULL DEFAULT '',
     branch_name TEXT NOT NULL DEFAULT '',
     final_diff TEXT NOT NULL DEFAULT '',
@@ -697,6 +699,18 @@ class CouncilStorage:
         with self._lock:
             with self._conn:
                 self._conn.executescript(_SCHEMA_SQL)
+                cols = {
+                    row["name"]
+                    for row in self._conn.execute("PRAGMA table_info(forge_runs);").fetchall()
+                }
+                if "pause_after_stage1" not in cols:
+                    self._conn.execute(
+                        "ALTER TABLE forge_runs ADD COLUMN pause_after_stage1 INTEGER NOT NULL DEFAULT 0;"
+                    )
+                if "pause_after_blueprint" not in cols:
+                    self._conn.execute(
+                        "ALTER TABLE forge_runs ADD COLUMN pause_after_blueprint INTEGER NOT NULL DEFAULT 0;"
+                    )
 
     def create_session(
         self,
@@ -1025,10 +1039,10 @@ class CouncilStorage:
                     INSERT INTO forge_runs (
                         session_id, current_stage, architect_model, architect_effort,
                         coder_model, coder_effort, qa_model, qa_effort,
-                        max_fix_loops, pause_on_pareto, worktree_dir, branch_name,
-                        final_diff, applied_to_workspace, applied_at, updated_at
+                        max_fix_loops, pause_on_pareto, pause_after_stage1, pause_after_blueprint,
+                        worktree_dir, branch_name, final_diff, applied_to_workspace, applied_at, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(session_id) DO UPDATE SET
                         current_stage = excluded.current_stage,
                         architect_model = excluded.architect_model,
@@ -1039,6 +1053,8 @@ class CouncilStorage:
                         qa_effort = excluded.qa_effort,
                         max_fix_loops = excluded.max_fix_loops,
                         pause_on_pareto = excluded.pause_on_pareto,
+                        pause_after_stage1 = excluded.pause_after_stage1,
+                        pause_after_blueprint = excluded.pause_after_blueprint,
                         worktree_dir = excluded.worktree_dir,
                         branch_name = excluded.branch_name,
                         final_diff = excluded.final_diff,
@@ -1057,6 +1073,8 @@ class CouncilStorage:
                         forge.qa_effort,
                         int(forge.max_fix_loops),
                         1 if forge.pause_on_pareto else 0,
+                        1 if forge.pause_after_stage1 else 0,
+                        1 if forge.pause_after_blueprint else 0,
                         forge.worktree_dir,
                         forge.branch_name,
                         forge.final_diff,
@@ -1144,6 +1162,8 @@ class CouncilStorage:
             qa_effort=run_row["qa_effort"],
             max_fix_loops=int(run_row["max_fix_loops"]),
             pause_on_pareto=bool(run_row["pause_on_pareto"]),
+            pause_after_stage1=bool(run_row["pause_after_stage1"]) if "pause_after_stage1" in run_row.keys() else False,
+            pause_after_blueprint=bool(run_row["pause_after_blueprint"]) if "pause_after_blueprint" in run_row.keys() else False,
             worktree_dir=run_row["worktree_dir"],
             branch_name=run_row["branch_name"],
             blueprint_versions=[

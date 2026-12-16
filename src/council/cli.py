@@ -66,6 +66,7 @@ from council.server import (
     run_doctor_diagnostics,
 )
 from council.storage import CouncilStorage
+from council.skill_assets import EXTRACT_ATTACHMENTS_SCRIPT, SKILL_MD_TEMPLATE
 
 _SUBCOMMANDS = frozenset(
     {"run", "resume", "forge", "forge-resume", "apply", "ui", "doctor", "demo", "install-skill"}
@@ -79,6 +80,7 @@ _VALUE_FLAGS = frozenset(
         "--max-rounds",
         "--max-fix-loops",
         "--coder-model",
+        "--blueprint-feedback",
         "--seat-timeout",
         "--host",
         "--port",
@@ -896,6 +898,15 @@ def _print_cli_event(event: CouncilEvent) -> None:
         _safe_print(
             f"\n[PAUSED] {p.get('message', '等待帕累托路线拍板')} (当前默认分支={p.get('active_branch')})"
         )
+    elif et == "forge_paused_stage1":
+        _safe_print(
+            f"\n[PAUSED · GATE 1] {p.get('message', 'Stage 1 盲审已完成，等待人工审批架构方案')} (outcome={p.get('outcome_type')})"
+        )
+    elif et == "forge_paused_blueprint":
+        _safe_print(
+            f"\n[PAUSED · GATE 2] {p.get('message', 'Stage 2 施工图已生成，等待人工审批')} "
+            f"(v{p.get('version_num', 1)} · {p.get('target_files_count', 0)} 个目标文件)"
+        )
     elif et == "forge_completed":
         _safe_print(
             f"\n[FORGE DONE] 四阶段流水线结束：status={p.get('status')} | stage={p.get('forge_stage')} | "
@@ -1004,6 +1015,8 @@ async def run_headless_forge(
     seat_ids: list[str] | None = None,
     coder_model: str | None = None,
     pause_on_pareto: bool | None = None,
+    pause_after_stage1: bool | None = None,
+    pause_after_blueprint: bool | None = None,
     max_rounds: int = 6,
     max_fix_loops: int = 3,
     out_dir: Path | None = None,
@@ -1036,6 +1049,16 @@ async def run_headless_forge(
     effective_pause_pareto = (
         bool(pause_on_pareto) if pause_on_pareto is not None else bool(cfg.forge.pause_on_pareto)
     )
+    effective_pause_stage1 = (
+        bool(pause_after_stage1)
+        if pause_after_stage1 is not None
+        else bool(cfg.forge.pause_after_stage1)
+    )
+    effective_pause_blueprint = (
+        bool(pause_after_blueprint)
+        if pause_after_blueprint is not None
+        else bool(cfg.forge.pause_after_blueprint)
+    )
 
     session_id = f"forge-{uuid.uuid4().hex[:12]}"
     resolved_ws = workspace_dir.resolve()
@@ -1064,6 +1087,8 @@ async def run_headless_forge(
             max_rounds=max_rounds,
             max_fix_loops=max_fix_loops,
             pause_on_pareto=effective_pause_pareto,
+            pause_after_stage1=effective_pause_stage1,
+            pause_after_blueprint=effective_pause_blueprint,
             session_id=session_id,
             out_dir=target_out,
             war_room_template=load_war_room_html(),
@@ -1078,6 +1103,8 @@ async def resume_headless_forge(
     session_id: str,
     workspace_dir: Path,
     coder_model: str | None = None,
+    pause_after_blueprint: bool | None = None,
+    blueprint_feedback: str = "",
     max_rounds: int = 6,
     max_fix_loops: int | None = None,
     out_dir: Path | None = None,
@@ -1143,6 +1170,8 @@ async def resume_headless_forge(
             max_rounds=max_rounds,
             max_fix_loops=loops,
             pause_on_pareto=existing.forge.pause_on_pareto if existing.forge else False,
+            pause_after_blueprint=pause_after_blueprint,
+            blueprint_feedback=blueprint_feedback,
             session_id=session_id,
             out_dir=export_dir,
             war_room_template=load_war_room_html(),
@@ -1344,56 +1373,25 @@ def _format_doctor_report(diag: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-SKILL_MD_TEMPLATE = f"""---
-name: council
-description: Invoke llm-council to run 3-vendor frontier architecture blind review (Carbon High + Astra Max + Opus High) or the full 4-stage Forge development pipeline (Review -> Neon XHigh Blueprint -> DeepSeek Flash Max Worktree Coding -> Astra Max Adversarial QA).
----
+def install_skill_command(
+    target_repo: Path | None = None,
+    *,
+    global_install: bool = False,
+) -> Path:
+    """Install `SKILL.md` and `scripts/extract_attachments.py` into `<target_repo>/.agents/skills/council/` or `~/.gemini/config/skills/council/`."""
+    if global_install:
+        skill_dir = Path.home() / ".gemini" / "config" / "skills" / "council"
+    else:
+        if target_repo is None:
+            raise ValueError("target_repo is required unless global_install=True")
+        repo_root = Path(target_repo).resolve()
+        skill_dir = repo_root / ".agents" / "skills" / "council"
 
-# `/council` — 多模型自动收敛会审与四阶段异构研发流水线
-
-当用户输入 `/council <命题或开发需求>` 时，可在当前仓库调用已安装的 `council` CLI 执行纯架构会审或完整四阶段研发交付。
-
-## 推荐调用命令
-
-1. **四阶段全顶配异构研发流水线（推荐：三巨头盲审 -> Neon XHigh 施工图 -> DeepSeek Flash Max 编码 -> Astra Max 对抗测试）**：
-   ```bash
-   council forge "<用户的开发任务>" --workspace .
-   council forge "<用户的开发任务>" --ui --coder-model deepseek-flash --workspace .
-   # 验收通过后一键合入当前工作区：
-   council apply <session_id> --workspace .
-   ```
-2. **三巨头顶配纯架构盲审（3 席：Gemini 4 Carbon High + GPT-6.3 Astra Max + Claude Opus 5.5 High）**：
-   ```bash
-   council "<用户的架构方案命题>" --preset trinity-max --workspace .
-   council "<用户的架构方案命题>" --ui --preset trinity-max --workspace .
-   ```
-3. **日常核心档（3 席：Neon + Opus + Sol）与底层攻坚档（4 席，含 {DEFAULT_SEATS["astra"].display_name}）**：
-   ```bash
-   council "<用户的架构方案命题>" --preset daily-core --workspace .
-   council "<用户的架构方案命题>" --preset deep-systems --workspace .
-   ```
-4. **通道探活与断点续跑**：
-   ```bash
-   council doctor
-   council resume <session_id> --workspace .
-   ```
-
-## 输出归档产物
-
-完成后将在 `.council/<session_id>/`（或 `--out-dir`）生成独立归档产物：
-- `FINAL_CONSENSUS.md`：MADR / ADR 格式终版架构共识文档。
-- `FORGE_REPORT.md`（`forge` 模式）：自带 YAML Frontmatter 的四阶段全链路复盘笔记（可直接归入 Obsidian 知识库）。
-- `IMPLEMENTATION_BLUEPRINT.json` & `implementation.diff`（`forge` 模式）：强类型施工图与通过对抗测试的完整补丁。
-- `council_trace.json` & `war_room.html`：完整结构化轨迹与零后端依赖单文件离线战情室。
-"""
-
-
-def install_skill_command(target_repo: Path) -> Path:
-    """Install `.agents/skills/council/SKILL.md` into `target_repo`."""
-    repo_root = Path(target_repo).resolve()
-    skill_path = repo_root / ".agents" / "skills" / "council" / "SKILL.md"
-    skill_path.parent.mkdir(parents=True, exist_ok=True)
+    skill_path = skill_dir / "SKILL.md"
+    script_path = skill_dir / "scripts" / "extract_attachments.py"
+    script_path.parent.mkdir(parents=True, exist_ok=True)
     skill_path.write_text(SKILL_MD_TEMPLATE.lstrip(), encoding="utf-8")
+    script_path.write_text(EXTRACT_ATTACHMENTS_SCRIPT.lstrip(), encoding="utf-8")
     return skill_path
 
 
@@ -1521,6 +1519,8 @@ def _run_forge_with_ui(
     seat_ids: list[str] | None,
     coder_model: str | None,
     pause_on_pareto: bool | None,
+    pause_after_stage1: bool | None,
+    pause_after_blueprint: bool | None,
     out_dir: Path | None,
     max_rounds: int,
     max_fix_loops: int,
@@ -1547,6 +1547,16 @@ def _run_forge_with_ui(
     )
     effective_pause = (
         bool(pause_on_pareto) if pause_on_pareto is not None else bool(cfg.forge.pause_on_pareto)
+    )
+    effective_pause_s1 = (
+        bool(pause_after_stage1)
+        if pause_after_stage1 is not None
+        else bool(cfg.forge.pause_after_stage1)
+    )
+    effective_pause_bp = (
+        bool(pause_after_blueprint)
+        if pause_after_blueprint is not None
+        else bool(cfg.forge.pause_after_blueprint)
     )
 
     session_id = f"forge-{uuid.uuid4().hex[:12]}"
@@ -1612,6 +1622,8 @@ def _run_forge_with_ui(
                         max_rounds=max_rounds,
                         max_fix_loops=max_fix_loops,
                         pause_on_pareto=effective_pause,
+                        pause_after_stage1=effective_pause_s1,
+                        pause_after_blueprint=effective_pause_bp,
                         session_id=session_id,
                         out_dir=session_out_dir,
                         war_room_template=war_room_template,
@@ -1735,6 +1747,16 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="当 Stage 1 出现帕累托路线分歧时暂停，等待人工选定路线后再进入编码",
     )
+    p_forge.add_argument(
+        "--pause-after-stage1",
+        action="store_true",
+        help="Stage 1 盲审收敛后立即暂停（门禁一：人工审批架构方案）",
+    )
+    p_forge.add_argument(
+        "--pause-after-blueprint",
+        action="store_true",
+        help="Stage 2 编译生成文件级施工蓝图后立即暂停（门禁二：人工审批施工图）",
+    )
     p_forge.add_argument("--max-rounds", type=int, default=6, help="Stage 1 最大盲审轮数（默认 6）")
     p_forge.add_argument("--max-fix-loops", type=int, default=3, help="Stage 3<->4 最大自动热修轮数（默认 3）")
     p_forge.add_argument("--seat-timeout", type=float, default=None, help="单席位超时秒数")
@@ -1749,6 +1771,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_fresume = subparsers.add_parser("forge-resume", help="从断点幂等续跑四阶段研发流水线会话")
     p_fresume.add_argument("session_id", help="需续跑的 Forge 会话 ID")
     p_fresume.add_argument("--coder-model", default=None, help="可选覆盖 Stage 3 编码模型")
+    p_fresume.add_argument(
+        "--pause-after-blueprint",
+        action="store_true",
+        help="续跑完成 Stage 2 施工蓝图编译后暂停（用于三道门禁中的门禁二审批）",
+    )
+    p_fresume.add_argument(
+        "--blueprint-feedback",
+        default="",
+        help="人工审阅 Stage 2 施工图后的修订指令（将触发 Neon XHigh 重编新版施工蓝图）",
+    )
     p_fresume.add_argument("--workspace", default=".", help="目标代码仓库目录")
     p_fresume.add_argument("--out-dir", default=None, help="导出归档目录")
     p_fresume.add_argument("--max-rounds", type=int, default=6, help="最大审议轮数")
@@ -1766,9 +1798,15 @@ def _build_parser() -> argparse.ArgumentParser:
     # council install-skill
     p_skill = subparsers.add_parser(
         "install-skill",
-        help="向目标仓库安装 .agents/skills/council/SKILL.md，支持在 agy 中输入 /council 触发",
+        help="安装 Antigravity /council 技能与附件预处理脚本（支持 --global 全局安装或指定仓库路径）",
     )
-    p_skill.add_argument("target_repo", help="目标代码仓库根目录路径")
+    p_skill.add_argument("target_repo", nargs="?", default=None, help="目标代码仓库根目录路径（不传 --global 时必填）")
+    p_skill.add_argument(
+        "--global",
+        dest="global_install",
+        action="store_true",
+        help="安装到本机全局 ~/.gemini/config/skills/council/，所有 Antigravity 工作区通用",
+    )
 
     return parser
 
@@ -1793,7 +1831,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if cmd == "install-skill":
-        skill_path = install_skill_command(Path(args.target_repo))
+        if not args.global_install and not args.target_repo:
+            _safe_print("[ERROR] 请指定目标仓库路径，或使用 `council install-skill --global` 全局安装。", file=sys.stderr)
+            return 1
+        skill_path = install_skill_command(
+            Path(args.target_repo) if args.target_repo else None,
+            global_install=bool(args.global_install),
+        )
         _safe_print(f"[OK] 已安装 Antigravity /council 技能文件：{skill_path}")
         return 0
 
@@ -1926,6 +1970,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         cfg_path = Path(args.config) if args.config else None
         seat_ids = _parse_seats_arg(args.seats)
         pause_flag = True if args.pause_on_pareto else None
+        pause_s1_flag = True if args.pause_after_stage1 else None
+        pause_bp_flag = True if args.pause_after_blueprint else None
 
         if args.ui:
             return _run_forge_with_ui(
@@ -1935,6 +1981,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 seat_ids=seat_ids,
                 coder_model=args.coder_model,
                 pause_on_pareto=pause_flag,
+                pause_after_stage1=pause_s1_flag,
+                pause_after_blueprint=pause_bp_flag,
                 out_dir=out_path,
                 max_rounds=args.max_rounds,
                 max_fix_loops=args.max_fix_loops,
@@ -1952,6 +2000,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 seat_ids=seat_ids,
                 coder_model=args.coder_model,
                 pause_on_pareto=pause_flag,
+                pause_after_stage1=pause_s1_flag,
+                pause_after_blueprint=pause_bp_flag,
                 max_rounds=args.max_rounds,
                 max_fix_loops=args.max_fix_loops,
                 out_dir=out_path,
@@ -1970,10 +2020,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"  council apply {trace.session_id} --workspace \"{ws}\""
             )
             return 0
-        if trace.status in {SessionStatus.PAUSED_QUORUM_FAILURE, SessionStatus.PAUSED_PARETO_APPROVAL}:
-            _safe_print(
-                f"\n[RESUME] 待恢复或拍板后执行：council forge-resume {trace.session_id} --workspace \"{ws}\""
+        if trace.status in {
+            SessionStatus.PAUSED_QUORUM_FAILURE,
+            SessionStatus.PAUSED_PARETO_APPROVAL,
+            SessionStatus.PAUSED_STAGE1_APPROVAL,
+            SessionStatus.PAUSED_BLUEPRINT_APPROVAL,
+        }:
+            next_hint = (
+                f"council forge-resume {trace.session_id} --pause-after-blueprint --workspace \"{ws}\""
+                if trace.status == SessionStatus.PAUSED_STAGE1_APPROVAL and (trace.forge and trace.forge.pause_after_blueprint)
+                else f"council forge-resume {trace.session_id} --workspace \"{ws}\""
             )
+            _safe_print(f"\n[RESUME] 人工审批通过后执行：{next_hint}")
             return 2
         return 1
 
@@ -1983,12 +2041,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         ws = Path(args.workspace).resolve()
         out_path = Path(args.out_dir) if args.out_dir else None
         cfg_path = Path(args.config) if args.config else None
+        resume_pause_bp = True if args.pause_after_blueprint else None
         try:
             trace, exported_dir = asyncio.run(
                 resume_headless_forge(
                     session_id=args.session_id,
                     workspace_dir=ws,
                     coder_model=args.coder_model,
+                    pause_after_blueprint=resume_pause_bp,
+                    blueprint_feedback=args.blueprint_feedback or "",
                     max_rounds=args.max_rounds,
                     max_fix_loops=args.max_fix_loops,
                     out_dir=out_path,
@@ -2002,7 +2063,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         _safe_print("\nForge 续跑结束，归档目录：" + str(exported_dir))
         if trace.status == SessionStatus.FORGE_COMPLETED:
             return 0
-        if trace.status in {SessionStatus.PAUSED_QUORUM_FAILURE, SessionStatus.PAUSED_PARETO_APPROVAL}:
+        if trace.status in {
+            SessionStatus.PAUSED_QUORUM_FAILURE,
+            SessionStatus.PAUSED_PARETO_APPROVAL,
+            SessionStatus.PAUSED_STAGE1_APPROVAL,
+            SessionStatus.PAUSED_BLUEPRINT_APPROVAL,
+        }:
             return 2
         return 1
 

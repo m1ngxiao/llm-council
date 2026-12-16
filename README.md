@@ -120,14 +120,18 @@ council doctor
 $env:DEEPSEEK_RELAY_API_KEY = "sk-your-relay-key"      # 或在系统环境变量中持久化配置
 council forge "为订单回调服务增加幂等去重锁与超时补偿机制" --workspace .
 
-# 3. 开启实时 Web 战情室直播四阶段研发，并升级使用 deepseek-pro 编码 + 帕累托分叉暂停拍板
-council forge "重构高并发日志落盘模块" --ui --coder-model deepseek-pro --pause-on-pareto --max-fix-loops 3
+# 3. 三道门禁逐级审批模式（Stage 1 审方案 -> Stage 2 审文件级施工图 -> Stage 3<->4 测试全绿后审合入）
+council forge "重构高并发日志落盘模块" --pause-after-stage1 --pause-after-blueprint --workspace .
+council forge-resume <forge-session-id> --pause-after-blueprint --workspace .
+# （可选：对 Stage 2 施工图提出修改意见并重编）
+council forge-resume <forge-session-id> --blueprint-feedback "增加批量刷盘超时配置项" --pause-after-blueprint --workspace .
+council forge-resume <forge-session-id> --workspace .
 
 # 4. Stage 4 对抗测试全绿灯通过后，将隔离 Worktree 改动一键合入主工作区
 council apply <forge-session-id> --workspace .
 
-# 5. Forge 流水线挂起或人工选定帕累托分支后的断点幂等续跑
-council forge-resume <forge-session-id> --workspace .
+# 5. 开启实时 Web 战情室直播四阶段研发，并升级使用 deepseek-pro 编码
+council forge "重构高并发日志落盘模块" --ui --coder-model deepseek-pro --pause-on-pareto --max-fix-loops 3
 
 # 6. 纯架构去名盲审模式（仅运行多轮收敛审议并产出 FINAL_CONSENSUS.md，不改代码）
 council "重构订单支付回调的幂等事务状态机"                              # 默认 daily-core 预设
@@ -141,7 +145,8 @@ council ui --workspace . --host 127.0.0.1 --port 7860
 # 8. 零外部 API 配额离线演示（真实在本地跑 8 线程 SQLite WAL vs JSONL 并发压测与 AST 验真）
 council demo --out-dir ./demo_out --ui
 
-# 9. 向目标代码仓库安装 Antigravity `/council` 技能文件
+# 9. 安装 Antigravity `/council` 技能与多格式附件解包提取器（支持本机全局安装或单仓库安装）
+council install-skill --global
 council install-skill /path/to/your-repo
 ```
 
@@ -283,6 +288,7 @@ src/council/
 ├── process_utils.py             # 跨平台进程组管控、流式心跳看门狗与进程树强杀回收
 ├── storage.py                   # SQLite WAL 幂等存储、WSL2 /mnt/* 热库重定向、行级 Diff 与原子归档导出
 ├── server.py                    # FastAPI REST & SSE 控制面、全通道 doctor 诊断、分支切换与一键 Apply
+├── skill_assets.py              # Antigravity `/council` 三道门禁技能模板与 PPTX/DOCX/XLSX/ZIP 零依赖提取脚本
 ├── cli.py                       # `council` 命令入口（forge / forge-resume / apply / run / resume / ui / doctor / demo / install-skill）
 ├── providers/
 │   ├── base.py                  # SeatProvider 抽象基类、子进程桥接与结构化 JSON 提取器
@@ -311,7 +317,7 @@ tests/
 
 ## 运行自动化测试
 
-全部 98 项单元与集成测试均基于本地模拟 CLI、Mock Transport 与真实隔离沙箱运行，**零外部 API 配额消耗**：
+全部 100 项单元与集成测试均基于本地模拟 CLI、Mock Transport 与真实隔离沙箱运行，**零外部 API 配额消耗**：
 
 ```bash
 uv run pytest -v

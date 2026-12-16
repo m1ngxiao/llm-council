@@ -765,6 +765,9 @@ class ForgePipelineOrchestrator:
         max_rounds: int = 6,
         max_fix_loops: int = 3,
         pause_on_pareto: bool = False,
+        pause_after_stage1: bool = False,
+        pause_after_blueprint: bool | None = None,
+        blueprint_feedback: str = "",
         session_id: str | None = None,
         random_seed: str | None = None,
         out_dir: Path | None = None,
@@ -777,6 +780,16 @@ class ForgePipelineOrchestrator:
         bias_val = pareto_bias.value if isinstance(pareto_bias, ParetoBias) else str(pareto_bias)
 
         existing_trace = self.storage.load_session_trace(sid)
+        resumed_from_stage1_pause = (
+            existing_trace is not None
+            and existing_trace.status
+            in {SessionStatus.PAUSED_PARETO_APPROVAL, SessionStatus.PAUSED_STAGE1_APPROVAL}
+        )
+        resumed_from_blueprint_pause = (
+            existing_trace is not None
+            and existing_trace.status == SessionStatus.PAUSED_BLUEPRINT_APPROVAL
+        )
+
         forge = (
             existing_trace.forge.model_copy(deep=True)
             if (existing_trace is not None and existing_trace.forge is not None)
@@ -792,8 +805,20 @@ class ForgePipelineOrchestrator:
                 qa_effort=self.qa_provider.seat.effort,
                 max_fix_loops=max(1, int(max_fix_loops)),
                 pause_on_pareto=bool(pause_on_pareto),
+                pause_after_stage1=bool(pause_after_stage1),
+                pause_after_blueprint=bool(pause_after_blueprint) if pause_after_blueprint is not None else False,
             )
         )
+
+        if pause_after_stage1:
+            forge.pause_after_stage1 = True
+        if pause_after_blueprint is not None:
+            effective_pause_blueprint = bool(pause_after_blueprint)
+            forge.pause_after_blueprint = effective_pause_blueprint
+        elif resumed_from_blueprint_pause:
+            effective_pause_blueprint = False
+        else:
+            effective_pause_blueprint = bool(forge.pause_after_blueprint)
 
         if not resuming or existing_trace is None:
             self.storage.create_session(
@@ -803,6 +828,20 @@ class ForgePipelineOrchestrator:
                 preset=preset,
                 pareto_bias=bias_val,
                 status=SessionStatus.RUNNING,
+            )
+        elif existing_trace.status in {
+            SessionStatus.PAUSED_QUORUM_FAILURE,
+            SessionStatus.PAUSED_PARETO_APPROVAL,
+            SessionStatus.PAUSED_STAGE1_APPROVAL,
+            SessionStatus.PAUSED_BLUEPRINT_APPROVAL,
+        }:
+            self.storage.update_session_status(
+                sid,
+                status=SessionStatus.RUNNING,
+                outcome_type=existing_trace.outcome_type,
+                active_branch=existing_trace.active_branch,
+                final_markdown=existing_trace.final_markdown,
+                outcome=existing_trace.outcome,
             )
         self.storage.save_forge_run(forge)
 
@@ -819,12 +858,9 @@ class ForgePipelineOrchestrator:
                 SessionStatus.CONVERGED_PARETO_FORK,
                 SessionStatus.MAX_ROUNDS_REACHED,
                 SessionStatus.PAUSED_PARETO_APPROVAL,
+                SessionStatus.PAUSED_STAGE1_APPROVAL,
+                SessionStatus.PAUSED_BLUEPRINT_APPROVAL,
             }
-        )
-
-        resumed_from_pareto_pause = (
-            existing_trace is not None
-            and existing_trace.status == SessionStatus.PAUSED_PARETO_APPROVAL
         )
 
         if not stage1_done:
@@ -871,7 +907,7 @@ class ForgePipelineOrchestrator:
             if (
                 trace.outcome_type == OutcomeType.PARETO_FORK
                 and forge.pause_on_pareto
-                and not resumed_from_pareto_pause
+                and not resumed_from_stage1_pause
             ):
                 forge.current_stage = PipelineStage.PAUSED_PARETO
                 self.storage.save_forge_run(forge)
@@ -901,21 +937,40 @@ class ForgePipelineOrchestrator:
                 reloaded = self.storage.load_session_trace(sid)
                 assert reloaded is not None
                 return reloaded
+
+            if forge.pause_after_stage1 and not resumed_from_stage1_pause:
+                forge.current_stage = PipelineStage.PAUSED_STAGE1
+                self.storage.save_forge_run(forge)
+                self.storage.update_session_status(
+                    sid,
+                    status=SessionStatus.PAUSED_STAGE1_APPROVAL,
+                    outcome_type=trace.outcome_type,
+                    active_branch=trace.active_branch,
+                    final_markdown=trace.final_markdown,
+                    outcome=trace.outcome,
+                )
+                self.storage.checkpoint_and_sync(
+                    session_id=sid, out_dir=out_dir, war_room_template=war_room_template
+                )
+                await self._emit(
+                    CouncilEvent(
+                        event_type="forge_paused_stage1",
+                        session_id=sid,
+                        round_num=trace.outcome.rounds_completed if trace.outcome else 0,
+                        payload={
+                            "status": SessionStatus.PAUSED_STAGE1_APPROVAL.value,
+                            "outcome_type": trace.outcome_type.value if trace.outcome_type else None,
+                            "active_branch": trace.active_branch,
+                            "message": "Stage 1 架构盲审已收敛封板，等待人工审批方案后继续 Stage 2 施工图编译。",
+                        },
+                    )
+                )
+                reloaded = self.storage.load_session_trace(sid)
+                assert reloaded is not None
+                return reloaded
         else:
             assert existing_trace is not None
             trace = existing_trace
-
-        # ------------------------------------------------------------------
-        # Prepare persistent isolated Git worktree for Stages 3 & 4
-        # ------------------------------------------------------------------
-        worktree_dir, branch_name, _ = await prepare_forge_worktree(
-            resolved_ws,
-            sid,
-            worktree_root=self.worktree_root,
-        )
-        forge.worktree_dir = str(worktree_dir)
-        forge.branch_name = branch_name
-        self.storage.save_forge_run(forge)
 
         # Restore coder remote_session_id if resuming mid-Stage 3/4
         if forge.coding_iterations and not self.coder_provider.remote_session_id:
@@ -924,7 +979,7 @@ class ForgePipelineOrchestrator:
                 self.coder_provider.remote_session_id = last_remote
 
         heartbeat = self._make_heartbeat(sid)
-        design_flaw_feedback = ""
+        design_flaw_feedback = blueprint_feedback.strip()
         blueprint_redesigns = 0
         max_blueprint_redesigns = 1
         passed_qa = False
@@ -971,7 +1026,9 @@ class ForgePipelineOrchestrator:
                 forge.blueprint_versions.append(blueprint)
                 design_flaw_feedback = ""
                 self.storage.save_forge_run(forge)
-                self.storage.checkpoint_and_sync()
+                self.storage.checkpoint_and_sync(
+                    session_id=sid, out_dir=out_dir, war_room_template=war_room_template
+                )
                 await self._emit(
                     CouncilEvent(
                         event_type="blueprint_compiled",
@@ -982,6 +1039,50 @@ class ForgePipelineOrchestrator:
                         },
                     )
                 )
+
+                if effective_pause_blueprint and blueprint_redesigns == 0:
+                    forge.current_stage = PipelineStage.PAUSED_BLUEPRINT
+                    self.storage.save_forge_run(forge)
+                    self.storage.update_session_status(
+                        sid,
+                        status=SessionStatus.PAUSED_BLUEPRINT_APPROVAL,
+                        outcome_type=trace.outcome_type,
+                        active_branch=trace.active_branch,
+                        final_markdown=trace.final_markdown,
+                        outcome=trace.outcome,
+                    )
+                    self.storage.checkpoint_and_sync(
+                        session_id=sid, out_dir=out_dir, war_room_template=war_room_template
+                    )
+                    await self._emit(
+                        CouncilEvent(
+                            event_type="forge_paused_blueprint",
+                            session_id=sid,
+                            round_num=len(forge.blueprint_versions),
+                            payload={
+                                "status": SessionStatus.PAUSED_BLUEPRINT_APPROVAL.value,
+                                "version_num": len(forge.blueprint_versions),
+                                "blueprint_title": blueprint.blueprint_title,
+                                "target_files_count": len(blueprint.target_files),
+                                "message": "Stage 2 文件级施工蓝图已编译完成，等待人工审批后进入 Stage 3 沙箱编码。",
+                            },
+                        )
+                    )
+                    reloaded = self.storage.load_session_trace(sid)
+                    assert reloaded is not None
+                    return reloaded
+
+            # --------------------------------------------------------------
+            # Prepare persistent isolated Git worktree for Stages 3 & 4
+            # --------------------------------------------------------------
+            worktree_dir, branch_name, _ = await prepare_forge_worktree(
+                resolved_ws,
+                sid,
+                worktree_root=self.worktree_root,
+            )
+            forge.worktree_dir = str(worktree_dir)
+            forge.branch_name = branch_name
+            self.storage.save_forge_run(forge)
 
             active_blueprint = forge.blueprint_versions[-1]
             bp_ver = len(forge.blueprint_versions)

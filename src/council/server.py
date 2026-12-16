@@ -56,7 +56,15 @@ from council.schemas import (
 from council.storage import WAR_ROOM_TEMPLATE_PATH, CouncilStorage, load_war_room_html
 
 _SECRET_FIELD_NAMES = frozenset({"api_key", "secret", "token", "access_token", "password"})
-_TERMINAL_SSE_EVENTS = frozenset({"session_completed", "quorum_paused", "forge_paused_pareto"})
+_TERMINAL_SSE_EVENTS = frozenset(
+    {
+        "session_completed",
+        "quorum_paused",
+        "forge_paused_pareto",
+        "forge_paused_stage1",
+        "forge_paused_blueprint",
+    }
+)
 
 ProviderFactory = Callable[..., SeatProvider]
 CoderFactory = Callable[..., CoderProviderProtocol]
@@ -591,6 +599,8 @@ class CreateSessionRequest(BaseModel):
     mode: Literal["review", "forge"] = "review"
     coder_model: str | None = None
     pause_on_pareto: bool | None = None
+    pause_after_stage1: bool | None = None
+    pause_after_blueprint: bool | None = None
     max_fix_loops: int = Field(default=3, ge=1, le=10)
 
 
@@ -940,6 +950,16 @@ def create_app(
                 if req.pause_on_pareto is not None
                 else bool(cfg.forge.pause_on_pareto)
             )
+            pause_stage1 = (
+                bool(req.pause_after_stage1)
+                if req.pause_after_stage1 is not None
+                else bool(cfg.forge.pause_after_stage1)
+            )
+            pause_blueprint = (
+                bool(req.pause_after_blueprint)
+                if req.pause_after_blueprint is not None
+                else bool(cfg.forge.pause_after_blueprint)
+            )
             forge_orchestrator = ForgePipelineOrchestrator(
                 review_providers=providers,
                 architect_provider=arch_provider,
@@ -959,6 +979,8 @@ def create_app(
                         max_rounds=req.max_rounds,
                         max_fix_loops=req.max_fix_loops,
                         pause_on_pareto=pause_pareto,
+                        pause_after_stage1=pause_stage1,
+                        pause_after_blueprint=pause_blueprint,
                         session_id=session_id,
                         out_dir=session_out_dir,
                         war_room_template=war_room_template,
@@ -1066,6 +1088,24 @@ def create_app(
                         event_type="quorum_paused",
                         session_id=session_id,
                         round_num=max((b.round_num for b in trace.ballots), default=0),
+                        payload={"status": trace.status.value},
+                    )
+                )
+            elif trace.status == SessionStatus.PAUSED_STAGE1_APPROVAL:
+                yield _format_sse_event(
+                    CouncilEvent(
+                        event_type="forge_paused_stage1",
+                        session_id=session_id,
+                        round_num=trace.outcome.rounds_completed if trace.outcome else 0,
+                        payload={"status": trace.status.value},
+                    )
+                )
+            elif trace.status == SessionStatus.PAUSED_BLUEPRINT_APPROVAL:
+                yield _format_sse_event(
+                    CouncilEvent(
+                        event_type="forge_paused_blueprint",
+                        session_id=session_id,
+                        round_num=len(trace.forge.blueprint_versions) if trace.forge else 1,
                         payload={"status": trace.status.value},
                     )
                 )

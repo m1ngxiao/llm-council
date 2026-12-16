@@ -61,6 +61,8 @@ class SessionStatus(str, Enum):
     MAX_ROUNDS_REACHED = "MAX_ROUNDS_REACHED"
     PAUSED_QUORUM_FAILURE = "PAUSED_QUORUM_FAILURE"
     PAUSED_PARETO_APPROVAL = "PAUSED_PARETO_APPROVAL"
+    PAUSED_STAGE1_APPROVAL = "PAUSED_STAGE1_APPROVAL"
+    PAUSED_BLUEPRINT_APPROVAL = "PAUSED_BLUEPRINT_APPROVAL"
     FORGE_COMPLETED = "FORGE_COMPLETED"
     FAILED = "FAILED"
 
@@ -73,6 +75,8 @@ class PipelineStage(str, Enum):
     STAGE3_CODING = "STAGE3_CODING"
     STAGE4_QA = "STAGE4_QA"
     PAUSED_PARETO = "PAUSED_PARETO"
+    PAUSED_STAGE1 = "PAUSED_STAGE1"
+    PAUSED_BLUEPRINT = "PAUSED_BLUEPRINT"
     COMPLETED = "COMPLETED"
     FAILED = "FAILED"
 
@@ -123,6 +127,8 @@ EventType = Literal[
     "qa_tamper_reverted",
     "qa_verdict_submitted",
     "forge_paused_pareto",
+    "forge_paused_stage1",
+    "forge_paused_blueprint",
     "forge_completed",
     "forge_applied",
     "error",
@@ -488,6 +494,8 @@ class ForgeRunRecord(BaseModel):
     qa_effort: str = "max"
     max_fix_loops: int = 3
     pause_on_pareto: bool = False
+    pause_after_stage1: bool = False
+    pause_after_blueprint: bool = False
     worktree_dir: str = ""
     branch_name: str = ""
     blueprint_versions: list[ImplementationBlueprint] = Field(default_factory=list)
