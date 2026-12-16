@@ -24,6 +24,7 @@ from council.providers.base import (
 )
 from council.schemas import (
     Ballot,
+    ImplementationBlueprint,
     InitialProposal,
     ProbeAuditResult,
     TokenUsage,
@@ -160,6 +161,7 @@ class AgyCliProvider(SeatProvider):
         binary: str | Sequence[str] = "agy",
         output_format: Literal["stream-json", "json"] = "stream-json",
         timeout_sec: float | None = None,
+        idle_timeout_sec: float | None = None,
         env: Mapping[str, str] | None = None,
         disable_slash_commands: bool = False,
     ) -> None:
@@ -170,7 +172,17 @@ class AgyCliProvider(SeatProvider):
         if not self._binary_prefix:
             raise ValueError("binary must not be empty")
         self.output_format: Literal["stream-json", "json"] = output_format
-        self.timeout_sec: float = float(timeout_sec) if timeout_sec is not None else _default_seat_timeout()
+        has_env_timeout = bool(os.environ.get("COUNCIL_SEAT_TIMEOUT_SEC", "").strip())
+        is_deep_effort = (seat.effort or "").strip().lower() in {"xhigh", "max"}
+        if timeout_sec is not None:
+            self.timeout_sec = float(timeout_sec)
+            self.idle_timeout_sec = float(idle_timeout_sec) if idle_timeout_sec is not None else None
+        elif is_deep_effort and not has_env_timeout:
+            self.timeout_sec = 3600.0
+            self.idle_timeout_sec = float(idle_timeout_sec) if idle_timeout_sec is not None else 600.0
+        else:
+            self.timeout_sec = _default_seat_timeout()
+            self.idle_timeout_sec = float(idle_timeout_sec) if idle_timeout_sec is not None else None
         self.env: dict[str, str] | None = dict(env) if env is not None else None
         self.disable_slash_commands: bool = disable_slash_commands
 
@@ -339,13 +351,15 @@ class AgyCliProvider(SeatProvider):
                 schema_file=schema_path,
                 use_remote_session=use_remote_session,
             )
-            proc_res = await _run_process(
-                argv,
-                cwd=workspace,
-                timeout_sec=self.timeout_sec,
-                env=self.env,
-                on_stdout_line=_on_stdout_line,
-            )
+            proc_kwargs: dict[str, Any] = {
+                "cwd": workspace,
+                "timeout_sec": self.timeout_sec,
+                "env": self.env,
+                "on_stdout_line": _on_stdout_line,
+            }
+            if self.idle_timeout_sec is not None:
+                proc_kwargs["idle_timeout_sec"] = self.idle_timeout_sec
+            proc_res = await _run_process(argv, **proc_kwargs)
         finally:
             if schema_path is not None:
                 schema_path.unlink(missing_ok=True)
@@ -510,6 +524,24 @@ class AgyCliProvider(SeatProvider):
         )
         payload = normalize_probe_coder_payload(turn.response, turn.structured_output)
         return payload, turn.usage
+
+    async def compile_blueprint(
+        self,
+        prompt: str,
+        workspace_dir: Path,
+        heartbeat: HeartbeatCallback | None = None,
+    ) -> tuple[ImplementationBlueprint, TokenUsage]:
+        turn = await self._invoke(
+            prompt,
+            Path(workspace_dir),
+            mode="plan",
+            schema=ImplementationBlueprint.strict_json_schema(),
+            heartbeat=heartbeat,
+            use_remote_session=False,
+        )
+        payload = self._resolve_structured_dict(turn)
+        blueprint = ImplementationBlueprint.model_validate(payload)
+        return blueprint, turn.usage
 
     @staticmethod
     def _resolve_structured_dict(turn: _AgyTurnResult) -> dict[str, Any]:

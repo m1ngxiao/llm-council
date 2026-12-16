@@ -588,6 +588,8 @@ class TestFastApiServer:
         monkeypatch.setenv("TEST_RELAY_SECRET", secret_value)
 
         config_path = tmp_path / "providers.toml"
+        for ds_env in ("DEEPSEEK_RELAY_API_KEY", "DEEPSEEK_INTRANET_API_KEY", "DEEPSEEK_API_KEY"):
+            monkeypatch.delenv(ds_env, raising=False)
         save_config(
             CouncilConfig(
                 default_preset="daily-core",

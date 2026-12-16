@@ -26,6 +26,7 @@ from council.schemas import (
     CouncilEvent,
     DraftDiff,
     DraftVersion,
+    ForgeRunRecord,
     GuardInterceptRecord,
     InitialProposal,
     OutcomeType,
@@ -188,6 +189,7 @@ class InMemoryStorage:
         self._guard_events: dict[str, list[GuardInterceptRecord]] = {}
         self._drafts: dict[str, dict[int, DraftVersion]] = {}
         self._probes: dict[str, dict[str, ProbeReceipt]] = {}
+        self._forge_runs: dict[str, ForgeRunRecord] = {}
 
     def create_session(
         self,
@@ -260,6 +262,13 @@ class InMemoryStorage:
     def save_probe_receipt(self, receipt: ProbeReceipt) -> None:
         self._probes.setdefault(receipt.session_id, {})[receipt.probe_id] = receipt.model_copy(deep=True)
 
+    def save_forge_run(self, forge: ForgeRunRecord) -> None:
+        self._forge_runs[forge.session_id] = forge.model_copy(deep=True)
+
+    def load_forge_run(self, session_id: str) -> ForgeRunRecord | None:
+        rec = self._forge_runs.get(session_id)
+        return rec.model_copy(deep=True) if rec is not None else None
+
     def load_session_trace(self, session_id: str) -> SessionTrace | None:
         row = self._sessions.get(session_id)
         if row is None:
@@ -292,6 +301,7 @@ class InMemoryStorage:
             draft_diffs=_compute_local_draft_diffs(drafts),
             outcome=row["outcome"].model_copy(deep=True) if row["outcome"] is not None else None,
             final_markdown=row["final_markdown"],
+            forge=self.load_forge_run(session_id),
         )
 
     def checkpoint_and_sync(

@@ -46,13 +46,21 @@
 
 ---
 
-## 三档内置预设阵容（`--preset`）
+## 四档内置预设阵容（`--preset`）与四阶段异构研发流水线（`council forge`）
 
 | 预设名称 | 参会席位 | 默认帕累托取舍倾向 | 适用场景 |
 | :--- | :--- | :--- | :--- |
-| `daily-core`（默认） | `neon` + `opus` + `sol`（3 席） | `maintainability_first`（可维护性与清晰度优先） | 日常模块设计、API 契约重构、CLI 与工具研发 |
+| `trinity-max`（`forge` 默认） | `carbon (high)` + `astra (max)` + `opus (high)`（3 席） | `long_horizon_cohesion`（跨模块长期演进稳健性优先） | **三巨头全顶配异构去名盲审**（宏观依赖图 + 底层并发状态机 + 安全契约统稿） |
+| `daily-core`（`run` 默认） | `neon` + `opus` + `sol`（3 席） | `maintainability_first`（可维护性与清晰度优先） | 日常模块设计、API 契约重构、CLI 与工具研发 |
 | `deep-systems` | `daily-core` + `astra`（4 席） | `performance_rigor_first`（吞吐、延迟与事务严密性优先） | 高并发存储、锁协议、异构推理管线与核心算法攻坚 |
 | `architecture-5` | `deep-systems` + `carbon`（5 席） | `long_horizon_cohesion`（跨模块长期演进稳健性优先） | 新项目立项、超大型多子系统耦合改造与架构迁移 |
+
+### 四阶段全顶配异构研发闭环（`council forge`）
+
+1. **Stage 1 · 三巨头去名盲审（`trinity-max`）**：`Gemini 4 Carbon (High)` + `GPT-6.3 Astra (Max)` + `Claude Opus 5.5 (High 首席匿名统稿)` 盲写立论、反讨好红牌校验与隔离探针实测，封板输出 `FINAL_CONSENSUS.md`。
+2. **Stage 2 · 施工图强契约编译**：`Gemini 4 Neon (XHigh)`（`agy --effort xhigh --mode=plan --json-schema`）只读扫描仓库，输出文件级接口签名与测试矩阵 `IMPLEMENTATION_BLUEPRINT.json`。
+3. **Stage 3 · 隔离工作树高吞吐编码**：在主工作区外创建 `git worktree` 分支 `council/<session_id>`，通过 `claude --bare -p`（100% 物理隔离本机 `~/.claude/settings.json`，内存态注入 `DEEPSEEK_RELAY_API_KEY` / `DEEPSEEK_INTRANET_API_KEY` 并在四级内网/隧道网关间自动探活切换）驱动 `deepseek-flash`（或 `--coder-model deepseek-pro`）完成编码与语法自检。
+4. **Stage 4 · 测改分离对抗验收**：`GPT-6.3 Astra (Max)` 在隔离工作树中编写边界/破坏性测试并真实运行测试套件。内置 **业务源码 SHA-256 测改分离锁**（严禁 QA 偷改 `src/`，违者自动回滚并转交 Stage 3 正规热修）与 **AST 反假测审计**；全绿灯 `PASS` 后自动导出可直接归入 Obsidian 的 `FORGE_REPORT.md`，并支持 `council apply <session_id>` 一键合入主工作区。
 
 此外支持通过 `--seats neon,opus,sol,my-relay:gpt-6.2-sol` 或 Web 抽屉自由混编任意内置席位与 HTTP 中转模型。
 
@@ -99,7 +107,13 @@ council ui --workspace . --host 127.0.0.1 --port 7860
 # 7. 法定人数不足挂起后的断点幂等续跑
 council resume <session_id> --workspace .
 
-# 8. 为指定代码仓库安装 Antigravity CLI `/council` 技能文件
+# 8. 四阶段全顶配异构研发闭环（盲审 -> Neon XHigh 施工图 -> DeepSeek 隔离编码 -> Astra Max 对抗测试）
+$env:DEEPSEEK_RELAY_API_KEY = "sk-your-relay-key"   # 或 DEEPSEEK_INTRANET_API_KEY
+council forge "为订单回调服务增加幂等去重锁与超时补偿机制" --workspace .
+council forge "重构高并发日志落盘模块" --ui --coder-model deepseek-pro --pause-on-pareto
+council apply <session_id> --workspace .            # 对抗测试全绿灯后一键合入主工作区
+
+# 9. 为指定代码仓库安装 Antigravity CLI `/council` 技能文件
 council install-skill /path/to/your-repo
 ```
 

@@ -20,14 +20,19 @@ from typing import Any
 from council.config import DEFAULT_SEATS, PRESETS
 from council.schemas import (
     Ballot,
+    CodingIterationRecord,
     ConvergenceOutcome,
     DraftDiff,
     DraftVersion,
+    ForgeRunRecord,
     GuardInterceptRecord,
+    ImplementationBlueprint,
     InitialProposal,
     OutcomeType,
+    PipelineStage,
     ProbeAuditResult,
     ProbeReceipt,
+    QAIterationRecord,
     RoundBallotRecord,
     SeatRuntimeInfo,
     SessionStatus,
@@ -160,6 +165,53 @@ CREATE TABLE IF NOT EXISTS empirical_probes (
     retried_after_rejection INTEGER NOT NULL DEFAULT 0,
     empirical_verdict TEXT NOT NULL DEFAULT 'CONFIRMED',
     PRIMARY KEY (session_id, probe_id),
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS forge_runs (
+    session_id TEXT PRIMARY KEY,
+    current_stage TEXT NOT NULL DEFAULT 'STAGE1_COUNCIL',
+    architect_model TEXT NOT NULL DEFAULT 'gemini-4-neon',
+    architect_effort TEXT NOT NULL DEFAULT 'xhigh',
+    coder_model TEXT NOT NULL DEFAULT 'deepseek-flash',
+    coder_effort TEXT NOT NULL DEFAULT 'max',
+    qa_model TEXT NOT NULL DEFAULT 'gpt-6.3-astra',
+    qa_effort TEXT NOT NULL DEFAULT 'max',
+    max_fix_loops INTEGER NOT NULL DEFAULT 3,
+    pause_on_pareto INTEGER NOT NULL DEFAULT 0,
+    worktree_dir TEXT NOT NULL DEFAULT '',
+    branch_name TEXT NOT NULL DEFAULT '',
+    final_diff TEXT NOT NULL DEFAULT '',
+    applied_to_workspace INTEGER NOT NULL DEFAULT 0,
+    applied_at TEXT,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS forge_blueprints (
+    session_id TEXT NOT NULL,
+    version_num INTEGER NOT NULL,
+    blueprint_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, version_num),
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS forge_coding_iterations (
+    session_id TEXT NOT NULL,
+    iteration_num INTEGER NOT NULL,
+    record_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, iteration_num),
+    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS forge_qa_iterations (
+    session_id TEXT NOT NULL,
+    iteration_num INTEGER NOT NULL,
+    record_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, iteration_num),
     FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
 );
 """
@@ -363,6 +415,147 @@ def compute_draft_diffs(drafts: list[DraftVersion]) -> list[DraftDiff]:
             )
         )
     return diffs
+
+
+def render_obsidian_forge_markdown(trace: SessionTrace) -> str:
+    """Render an Obsidian-ready Markdown ledger summarizing all 4 Forge pipeline stages."""
+    forge = trace.forge
+    date_prefix = (trace.created_at or utc_now_iso())[:10]
+    stage_str = forge.current_stage.value if forge else "REVIEW_ONLY"
+    safe_q = trace.question.replace('"', '\\"').replace("\n", " ").strip()
+
+    lines: list[str] = [
+        "---",
+        f'title: "{safe_q[:120]}"',
+        f"date: {date_prefix}",
+        f"session_id: {trace.session_id}",
+        f"preset: {trace.preset}",
+        f"status: {trace.status.value}",
+        f"forge_stage: {stage_str}",
+        "tags:",
+        "  - llm-council",
+        "  - adr",
+        "  - forge-pipeline",
+        "---",
+        "",
+        f"# 四阶段异构研发复盘：{trace.question}",
+        "",
+    ]
+
+    if forge is not None:
+        lines.extend(
+            [
+                "## 0. 流水线模型配置总览",
+                "",
+                "| 阶段 | 角色 | 模型与档位 | 当前状态 |",
+                "| :--- | :--- | :--- | :--- |",
+                f"| Stage 1 | 三巨头去名盲审 | `{trace.preset}` | `{trace.outcome_type.value if trace.outcome_type else trace.status.value}` |",
+                f"| Stage 2 | 施工图强契约编译 | `{forge.architect_model}` (`{forge.architect_effort}`) | 共编译 {len(forge.blueprint_versions)} 版 |",
+                f"| Stage 3 | 隔离工作树高吞吐编码 | `{forge.coder_model}` (`{forge.coder_effort}`) | 共迭代 {len(forge.coding_iterations)} 轮 |",
+                f"| Stage 4 | 测改分离对抗验收 | `{forge.qa_model}` (`{forge.qa_effort}`) | 共核验 {len(forge.qa_iterations)} 轮 (`{stage_str}`) |",
+                "",
+            ]
+        )
+
+    lines.extend(
+        [
+            "---",
+            "",
+            "## Stage 1：架构共识决策（ADR）",
+            "",
+            trace.final_markdown.strip() or "_（尚未生成终版 ADR）_",
+            "",
+        ]
+    )
+
+    if forge is not None and forge.blueprint_versions:
+        bp = forge.blueprint_versions[-1]
+        lines.extend(
+            [
+                "---",
+                "",
+                f"## Stage 2：代码施工图契约（{bp.blueprint_title}）",
+                "",
+                bp.architecture_summary.strip(),
+                "",
+                "### 文件变更契约",
+                "",
+            ]
+        )
+        for tf in bp.target_files:
+            sigs = ", ".join(f"`{s}`" for s in tf.interface_signatures) if tf.interface_signatures else "无新增公开签名"
+            lines.append(f"- **`{tf.path}`** (`{tf.action}`)：{tf.purpose}（接口：{sigs}）")
+        lines.append("")
+
+        if bp.invariants:
+            lines.extend(["### 严禁破坏的不变量（Invariants）", ""])
+            for inv in bp.invariants:
+                lines.append(f"- {inv}")
+            lines.append("")
+
+    if forge is not None and forge.coding_iterations:
+        last_code = forge.coding_iterations[-1]
+        changed = ", ".join(f"`{f}`" for f in last_code.changed_files) or "无"
+        lines.extend(
+            [
+                "---",
+                "",
+                f"## Stage 3：隔离工作树编码回执（第 {last_code.iteration_num} 轮）",
+                "",
+                f"- **隔离分支**：`{last_code.branch_name or forge.branch_name}`",
+                f"- **选定网关路由**：`{last_code.route_name}` (`{last_code.base_url}`)",
+                f"- **变更文件**：{changed}",
+                f"- **静态检查**：`{'PASS' if last_code.static_check_passed else 'FAIL'}`",
+                f"- **编码摘要**：{last_code.coder_summary}",
+                "",
+            ]
+        )
+
+    if forge is not None and forge.qa_iterations:
+        last_qa = forge.qa_iterations[-1]
+        v = last_qa.verdict
+        lines.extend(
+            [
+                "---",
+                "",
+                f"## Stage 4：对抗测试与风险核销（结论：`{v.verdict.value}`）",
+                "",
+                f"- **验收摘要**：{v.summary}",
+                f"- **执行测试命令**：{', '.join(f'`{c}`' for c in v.test_commands_run) or '无'}",
+                f"- **测试全绿灯**：`{v.all_tests_passed}`",
+                f"- **业务代码防篡改校验**：`{'拦截并回滚偷改: ' + ', '.join(last_qa.tampered_files_reverted) if last_qa.src_tamper_detected else '通过 (src/ 零篡改)'}`",
+                "",
+            ]
+        )
+        if v.risk_verifications:
+            lines.extend(
+                [
+                    "### 残余边界风险测试核销表",
+                    "",
+                    "| 风险项 | 核销状态 | 测试实测证据 |",
+                    "| :--- | :---: | :--- |",
+                ]
+            )
+            for rv in v.risk_verifications:
+                mark = "PASS" if rv.verified else "UNVERIFIED"
+                ev = rv.evidence.replace("\n", " ").replace("|", "\\|")
+                rk = rv.risk_summary.replace("\n", " ").replace("|", "\\|")
+                lines.append(f"| {rk} | `{mark}` | {ev} |")
+            lines.append("")
+
+        if v.test_output_excerpt.strip():
+            lines.extend(
+                [
+                    "### 测试终端输出摘录",
+                    "",
+                    "```text",
+                    v.test_output_excerpt.strip(),
+                    "```",
+                    "",
+                ]
+            )
+
+    return "\n".join(lines).strip() + "\n"
 
 
 def render_static_war_room_html(template_html: str, trace: SessionTrace) -> str:
@@ -820,6 +1013,156 @@ class CouncilStorage:
                     ),
                 )
 
+    def save_forge_run(self, forge: ForgeRunRecord) -> None:
+        """Idempotently persist 4-stage Forge pipeline metadata, blueprints, coding passes, and QA verdicts."""
+        now = utc_now_iso()
+        stage_str = _enum_str(forge.current_stage) or PipelineStage.STAGE1_COUNCIL.value
+
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO forge_runs (
+                        session_id, current_stage, architect_model, architect_effort,
+                        coder_model, coder_effort, qa_model, qa_effort,
+                        max_fix_loops, pause_on_pareto, worktree_dir, branch_name,
+                        final_diff, applied_to_workspace, applied_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(session_id) DO UPDATE SET
+                        current_stage = excluded.current_stage,
+                        architect_model = excluded.architect_model,
+                        architect_effort = excluded.architect_effort,
+                        coder_model = excluded.coder_model,
+                        coder_effort = excluded.coder_effort,
+                        qa_model = excluded.qa_model,
+                        qa_effort = excluded.qa_effort,
+                        max_fix_loops = excluded.max_fix_loops,
+                        pause_on_pareto = excluded.pause_on_pareto,
+                        worktree_dir = excluded.worktree_dir,
+                        branch_name = excluded.branch_name,
+                        final_diff = excluded.final_diff,
+                        applied_to_workspace = excluded.applied_to_workspace,
+                        applied_at = excluded.applied_at,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        forge.session_id,
+                        stage_str,
+                        forge.architect_model,
+                        forge.architect_effort,
+                        forge.coder_model,
+                        forge.coder_effort,
+                        forge.qa_model,
+                        forge.qa_effort,
+                        int(forge.max_fix_loops),
+                        1 if forge.pause_on_pareto else 0,
+                        forge.worktree_dir,
+                        forge.branch_name,
+                        forge.final_diff,
+                        1 if forge.applied_to_workspace else 0,
+                        forge.applied_at,
+                        now,
+                    ),
+                )
+
+                for idx, bp in enumerate(forge.blueprint_versions, start=1):
+                    self._conn.execute(
+                        """
+                        INSERT INTO forge_blueprints (session_id, version_num, blueprint_json, created_at)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(session_id, version_num) DO UPDATE SET
+                            blueprint_json = excluded.blueprint_json
+                        """,
+                        (forge.session_id, idx, bp.model_dump_json(), now),
+                    )
+
+                for coding_rec in forge.coding_iterations:
+                    self._conn.execute(
+                        """
+                        INSERT INTO forge_coding_iterations (session_id, iteration_num, record_json, created_at)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(session_id, iteration_num) DO UPDATE SET
+                            record_json = excluded.record_json
+                        """,
+                        (
+                            forge.session_id,
+                            coding_rec.iteration_num,
+                            coding_rec.model_dump_json(),
+                            coding_rec.created_at,
+                        ),
+                    )
+
+                for qa_rec in forge.qa_iterations:
+                    self._conn.execute(
+                        """
+                        INSERT INTO forge_qa_iterations (session_id, iteration_num, record_json, created_at)
+                        VALUES (?, ?, ?, ?)
+                        ON CONFLICT(session_id, iteration_num) DO UPDATE SET
+                            record_json = excluded.record_json
+                        """,
+                        (
+                            forge.session_id,
+                            qa_rec.iteration_num,
+                            qa_rec.model_dump_json(),
+                            qa_rec.created_at,
+                        ),
+                    )
+
+    def load_forge_run(self, session_id: str) -> ForgeRunRecord | None:
+        """Load persisted 4-stage Forge pipeline record if this session is a Forge run."""
+        with self._lock:
+            run_row = self._conn.execute(
+                "SELECT * FROM forge_runs WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if run_row is None:
+                return None
+
+            bp_rows = self._conn.execute(
+                "SELECT blueprint_json FROM forge_blueprints WHERE session_id = ? ORDER BY version_num ASC",
+                (session_id,),
+            ).fetchall()
+            coding_rows = self._conn.execute(
+                "SELECT record_json FROM forge_coding_iterations WHERE session_id = ? ORDER BY iteration_num ASC",
+                (session_id,),
+            ).fetchall()
+            qa_rows = self._conn.execute(
+                "SELECT record_json FROM forge_qa_iterations WHERE session_id = ? ORDER BY iteration_num ASC",
+                (session_id,),
+            ).fetchall()
+
+        return ForgeRunRecord(
+            session_id=run_row["session_id"],
+            enabled=True,
+            current_stage=PipelineStage(run_row["current_stage"]),
+            architect_model=run_row["architect_model"],
+            architect_effort=run_row["architect_effort"],
+            coder_model=run_row["coder_model"],
+            coder_effort=run_row["coder_effort"],
+            qa_model=run_row["qa_model"],
+            qa_effort=run_row["qa_effort"],
+            max_fix_loops=int(run_row["max_fix_loops"]),
+            pause_on_pareto=bool(run_row["pause_on_pareto"]),
+            worktree_dir=run_row["worktree_dir"],
+            branch_name=run_row["branch_name"],
+            blueprint_versions=[
+                ImplementationBlueprint.model_validate_json(r["blueprint_json"])
+                for r in bp_rows
+            ],
+            coding_iterations=[
+                CodingIterationRecord.model_validate_json(r["record_json"])
+                for r in coding_rows
+            ],
+            qa_iterations=[
+                QAIterationRecord.model_validate_json(r["record_json"])
+                for r in qa_rows
+            ],
+            final_diff=run_row["final_diff"],
+            applied_to_workspace=bool(run_row["applied_to_workspace"]),
+            applied_at=run_row["applied_at"],
+        )
+
     def list_sessions(self) -> list[SessionSummary]:
         """Return all persisted sessions ordered newest-first."""
         with self._lock:
@@ -835,12 +1178,14 @@ class CouncilStorage:
                     s.outcome_type,
                     s.active_branch,
                     s.outcome_json,
+                    fr.current_stage AS forge_stage,
                     COALESCE(
                         (SELECT MAX(rb.round_num) FROM round_ballots rb WHERE rb.session_id = s.session_id),
                         0
                     ) AS max_ballot_round,
                     (SELECT COUNT(*) FROM initial_proposals ip WHERE ip.session_id = s.session_id) AS proposal_count
                 FROM sessions s
+                LEFT JOIN forge_runs fr ON fr.session_id = s.session_id
                 ORDER BY s.created_at DESC, s.rowid DESC
                 """
             ).fetchall()
@@ -862,6 +1207,7 @@ class CouncilStorage:
                 elif int(row["proposal_count"] or 0) > 0:
                     rounds_completed = 1
 
+            forge_stage_val = row["forge_stage"]
             summaries.append(
                 SessionSummary(
                     session_id=row["session_id"],
@@ -873,6 +1219,8 @@ class CouncilStorage:
                     outcome_type=OutcomeType(row["outcome_type"]) if row["outcome_type"] else None,
                     active_branch=row["active_branch"],
                     rounds_completed=rounds_completed,
+                    is_forge=bool(forge_stage_val),
+                    forge_stage=PipelineStage(forge_stage_val) if forge_stage_val else None,
                 )
             )
         return summaries
@@ -1014,6 +1362,8 @@ class CouncilStorage:
             else None
         )
 
+        forge_record = self.load_forge_run(session_id)
+
         return SessionTrace(
             session_id=sess_row["session_id"],
             created_at=sess_row["created_at"],
@@ -1035,6 +1385,7 @@ class CouncilStorage:
             draft_diffs=draft_diffs,
             outcome=outcome,
             final_markdown=sess_row["final_markdown"],
+            forge=forge_record,
         )
 
     def checkpoint_wal(self) -> tuple[int, int, int]:
@@ -1077,11 +1428,33 @@ class CouncilStorage:
         )
         _atomic_write_text(html_path, render_static_war_room_html(template, trace))
 
-        return {
+        exported: dict[str, Path] = {
             "final_consensus": md_path,
             "council_trace": json_path,
             "war_room": html_path,
         }
+
+        if trace.forge is not None:
+            if trace.forge.blueprint_versions:
+                bp_path = target_dir / "IMPLEMENTATION_BLUEPRINT.json"
+                _atomic_write_text(
+                    bp_path,
+                    json.dumps(
+                        trace.forge.blueprint_versions[-1].model_dump(mode="json"),
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
+                )
+                exported["blueprint"] = bp_path
+            if trace.forge.final_diff:
+                diff_path = target_dir / "implementation.diff"
+                _atomic_write_text(diff_path, trace.forge.final_diff)
+                exported["implementation_diff"] = diff_path
+            forge_md_path = target_dir / "FORGE_REPORT.md"
+            _atomic_write_text(forge_md_path, render_obsidian_forge_markdown(trace))
+            exported["forge_report"] = forge_md_path
+
+        return exported
 
     def checkpoint_and_sync(
         self,

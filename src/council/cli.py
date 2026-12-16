@@ -32,8 +32,18 @@ from council.config import (
     resolve_seats,
 )
 from council.engine.orchestrator import CouncilOrchestrator
+from council.engine.pipeline import (
+    CoderProviderProtocol,
+    ForgePipelineOrchestrator,
+    apply_forge_to_workspace,
+)
 from council.process_utils import run_managed_process
-from council.providers import SeatProvider, create_provider
+from council.providers import (
+    ClaudeBareCoderProvider,
+    SeatProvider,
+    SmartDeepSeekRouter,
+    create_provider,
+)
 from council.schemas import (
     Ballot,
     CouncilEvent,
@@ -47,15 +57,19 @@ from council.schemas import (
     Verdict,
 )
 from council.server import (
+    CoderFactory,
     ProviderFactory,
     SessionEventBus,
+    build_forge_auxiliary_seats,
     create_app,
     load_war_room_html,
     run_doctor_diagnostics,
 )
 from council.storage import CouncilStorage
 
-_SUBCOMMANDS = frozenset({"run", "resume", "ui", "doctor", "demo", "install-skill"})
+_SUBCOMMANDS = frozenset(
+    {"run", "resume", "forge", "forge-resume", "apply", "ui", "doctor", "demo", "install-skill"}
+)
 _VALUE_FLAGS = frozenset(
     {
         "--preset",
@@ -63,6 +77,8 @@ _VALUE_FLAGS = frozenset(
         "--workspace",
         "--out-dir",
         "--max-rounds",
+        "--max-fix-loops",
+        "--coder-model",
         "--seat-timeout",
         "--host",
         "--port",
@@ -844,6 +860,47 @@ def _print_cli_event(event: CouncilEvent) -> None:
         _safe_print(f"  [DRAFT] 生成 {p.get('label')} ({p.get('author_model')}): {p.get('changelog')}")
     elif et == "quorum_paused":
         _safe_print(f"\n[PAUSED] 法定人数不足挂起：{p.get('reason')}")
+    elif et == "forge_stage_started":
+        _LAST_HEARTBEAT_BY_SEAT.clear()
+        _safe_print(f"\n=== [FORGE] 进入阶段：{p.get('stage')} ===")
+    elif et == "blueprint_compiled":
+        bp = p.get("blueprint") or {}
+        files_n = len(bp.get("target_files") or [])
+        _safe_print(
+            f"  [BLUEPRINT] 已生成第 {p.get('version_num', 1)} 版施工图：{bp.get('blueprint_title', '')}（覆盖 {files_n} 个目标文件）"
+        )
+    elif et == "coding_iteration_started":
+        _safe_print(
+            f"  [CODER] 启动第 {p.get('iteration_num')} 轮沙箱编码 (model={p.get('coder_model')})"
+        )
+    elif et == "coding_iteration_completed":
+        files_str = ", ".join(p.get("changed_files") or []) or "无文件变更"
+        chk = "通过" if p.get("static_check_passed") else "存在静态告警"
+        _safe_print(
+            f"  [CODER DONE] 路由={p.get('route_name')} | 静态自检={chk} | 变更={files_str}"
+        )
+    elif et == "qa_iteration_started":
+        _safe_print(
+            f"  [QA] 启动第 {p.get('iteration_num')} 轮异构对抗测试 ({p.get('qa_model')} · {p.get('qa_effort')})"
+        )
+    elif et == "qa_tamper_reverted":
+        reverted = ", ".join(p.get("tampered_files_reverted") or [])
+        _safe_print(
+            f"  [QA LOCK!] 拦截并回滚 QA 对业务源码的越权改动：{reverted}"
+        )
+    elif et == "qa_verdict_submitted":
+        _safe_print(
+            f"  [QA VERDICT] 第 {p.get('iteration_num')} 轮裁决 -> {p.get('verdict')} (all_tests_passed={p.get('all_tests_passed')})"
+        )
+    elif et == "forge_paused_pareto":
+        _safe_print(
+            f"\n[PAUSED] {p.get('message', '等待帕累托路线拍板')} (当前默认分支={p.get('active_branch')})"
+        )
+    elif et == "forge_completed":
+        _safe_print(
+            f"\n[FORGE DONE] 四阶段流水线结束：status={p.get('status')} | stage={p.get('forge_stage')} | "
+            f"编码轮次={p.get('coding_iterations')} | 测试轮次={p.get('qa_iterations')} | 分支={p.get('branch_name')}"
+        )
     elif et == "session_completed":
         _safe_print(
             f"\n[DONE] 审议封板：{p.get('status')} | outcome={p.get('outcome_type')} | "
@@ -939,6 +996,163 @@ async def run_headless_session(
         storage.close()
 
 
+async def run_headless_forge(
+    *,
+    question: str,
+    workspace_dir: Path,
+    preset: str | None = None,
+    seat_ids: list[str] | None = None,
+    coder_model: str | None = None,
+    pause_on_pareto: bool | None = None,
+    max_rounds: int = 6,
+    max_fix_loops: int = 3,
+    out_dir: Path | None = None,
+    config_path: Path | None = None,
+    provider_factory: ProviderFactory | None = None,
+    coder_factory: CoderFactory | None = None,
+    worktree_root: Path | None = None,
+) -> tuple[SessionTrace, Path]:
+    """Execute the full 4-stage Forge pipeline headlessly and export all 6 artifacts."""
+    cfg = load_config(config_path)
+    preset_name = preset or cfg.forge.review_preset or "trinity-max"
+    seats, pareto_bias = resolve_seats(preset_name=preset_name, custom_seat_ids=seat_ids, cfg=cfg)
+    factory = provider_factory or create_provider
+    review_providers = [factory(seat, cfg) for seat in seats]
+
+    arch_seat, qa_seat = build_forge_auxiliary_seats(cfg)
+    arch_provider = factory(arch_seat, cfg)
+    qa_provider = factory(qa_seat, cfg)
+
+    effective_coder_model = (coder_model or cfg.forge.coder_model or "deepseek-flash").strip()
+    if coder_factory is not None:
+        coder_provider: CoderProviderProtocol = coder_factory(effective_coder_model, cfg)
+    else:
+        coder_provider = ClaudeBareCoderProvider(
+            coder_model=effective_coder_model,
+            coder_effort=cfg.forge.coder_effort,
+            router=SmartDeepSeekRouter(cfg.forge.deepseek_routes),
+        )
+
+    effective_pause_pareto = (
+        bool(pause_on_pareto) if pause_on_pareto is not None else bool(cfg.forge.pause_on_pareto)
+    )
+
+    session_id = f"forge-{uuid.uuid4().hex[:12]}"
+    resolved_ws = workspace_dir.resolve()
+    target_out = out_dir.resolve() if out_dir is not None else (resolved_ws / ".council" / session_id)
+
+    storage = CouncilStorage.for_workspace(
+        resolved_ws,
+        session_id=session_id,
+        out_dir=target_out,
+    )
+    try:
+        pipeline = ForgePipelineOrchestrator(
+            review_providers=review_providers,
+            architect_provider=arch_provider,
+            coder_provider=coder_provider,
+            qa_provider=qa_provider,
+            storage=storage,
+            event_callback=_print_cli_event,
+            worktree_root=worktree_root,
+        )
+        trace = await pipeline.run_pipeline(
+            question=question,
+            workspace_dir=resolved_ws,
+            preset=preset_name,
+            pareto_bias=pareto_bias,
+            max_rounds=max_rounds,
+            max_fix_loops=max_fix_loops,
+            pause_on_pareto=effective_pause_pareto,
+            session_id=session_id,
+            out_dir=target_out,
+            war_room_template=load_war_room_html(),
+        )
+        return trace, target_out
+    finally:
+        storage.close()
+
+
+async def resume_headless_forge(
+    *,
+    session_id: str,
+    workspace_dir: Path,
+    coder_model: str | None = None,
+    max_rounds: int = 6,
+    max_fix_loops: int | None = None,
+    out_dir: Path | None = None,
+    config_path: Path | None = None,
+    provider_factory: ProviderFactory | None = None,
+    coder_factory: CoderFactory | None = None,
+    worktree_root: Path | None = None,
+) -> tuple[SessionTrace, Path]:
+    """Resume a paused Forge pipeline session idempotently from its SQLite checkpoint."""
+    cfg = load_config(config_path)
+    resolved_ws = workspace_dir.resolve()
+    storage, export_dir = _resolve_resume_storage(session_id, resolved_ws, out_dir)
+    try:
+        existing = storage.load_session_trace(session_id)
+        if existing is None:
+            raise KeyError(f"Session not found: {session_id}")
+
+        excluded_aux = {"forge_architect", "deepseek_coder", "forge_qa"}
+        saved_review_ids = [s.seat_id for s in existing.seats if s.seat_id not in excluded_aux] or None
+        seats, pareto_bias = resolve_seats(
+            preset_name=existing.preset,
+            custom_seat_ids=saved_review_ids,
+            cfg=cfg,
+        )
+        factory = provider_factory or create_provider
+        review_providers = [factory(seat, cfg) for seat in seats]
+
+        arch_seat, qa_seat = build_forge_auxiliary_seats(cfg)
+        arch_provider = factory(arch_seat, cfg)
+        qa_provider = factory(qa_seat, cfg)
+
+        saved_coder_model = existing.forge.coder_model if existing.forge else cfg.forge.coder_model
+        effective_coder_model = (coder_model or saved_coder_model or "deepseek-flash").strip()
+        if coder_factory is not None:
+            coder_provider: CoderProviderProtocol = coder_factory(effective_coder_model, cfg)
+        else:
+            coder_provider = ClaudeBareCoderProvider(
+                coder_model=effective_coder_model,
+                coder_effort=cfg.forge.coder_effort,
+                router=SmartDeepSeekRouter(cfg.forge.deepseek_routes),
+            )
+
+        loops = (
+            max_fix_loops
+            if max_fix_loops is not None
+            else (existing.forge.max_fix_loops if existing.forge else cfg.forge.max_fix_loops)
+        )
+
+        pipeline = ForgePipelineOrchestrator(
+            review_providers=review_providers,
+            architect_provider=arch_provider,
+            coder_provider=coder_provider,
+            qa_provider=qa_provider,
+            storage=storage,
+            event_callback=_print_cli_event,
+            worktree_root=worktree_root,
+        )
+        trace = await pipeline.run_pipeline(
+            question=existing.question,
+            workspace_dir=resolved_ws,
+            preset=existing.preset,
+            pareto_bias=pareto_bias,
+            max_rounds=max_rounds,
+            max_fix_loops=loops,
+            pause_on_pareto=existing.forge.pause_on_pareto if existing.forge else False,
+            session_id=session_id,
+            out_dir=export_dir,
+            war_room_template=load_war_room_html(),
+            resuming=True,
+        )
+        return trace, export_dir
+    finally:
+        storage.close()
+
+
 async def resume_headless_session(
     *,
     session_id: str,
@@ -956,6 +1170,17 @@ async def resume_headless_session(
         existing = storage.load_session_trace(session_id)
         if existing is None:
             raise KeyError(f"Session not found: {session_id}")
+
+        if existing.forge is not None:
+            storage.close()
+            return await resume_headless_forge(
+                session_id=session_id,
+                workspace_dir=resolved_ws,
+                out_dir=out_dir,
+                max_rounds=max_rounds,
+                config_path=config_path,
+                provider_factory=provider_factory,
+            )
 
         saved_seat_ids = [s.seat_id for s in existing.seats] or None
         seats, _ = resolve_seats(
@@ -1055,6 +1280,21 @@ def _format_doctor_report(diag: dict[str, Any]) -> str:
     lines.append(
         f"{'CLI: codex':<22} | {'[OK]' if codex.get('available') else '[MISS]':<8} | {codex.get('detail', '')}"
     )
+    claude_cli = diag.get("claude_code") or {}
+    if claude_cli:
+        lines.append(
+            f"{'CLI: claude (--bare)':<22} | {'[OK]' if claude_cli.get('available') else '[MISS]':<8} | {claude_cli.get('detail', '')}"
+        )
+
+    ds_routes = diag.get("deepseek_routes") or []
+    if ds_routes:
+        for rt in ds_routes:
+            env_tag = f"ENV=SET({rt.get('resolved_key_env')})" if rt.get("api_key_present") else f"ENV=MISSING({rt.get('api_key_env')})"
+            r_tag = "[OK]" if rt.get("available") else ("[KEY]" if rt.get("api_key_present") else "[--]")
+            lines.append(
+                f"{('DS: ' + str(rt.get('name', ''))[:18]):<22} | {r_tag:<8} | "
+                f"{rt.get('anthropic_base_url', '')} ({env_tag}) - {rt.get('detail', '')}"
+            )
 
     http_providers = diag.get("http_providers") or []
     if http_providers:
@@ -1097,37 +1337,42 @@ def _format_doctor_report(diag: dict[str, Any]) -> str:
             tag = "[READY]" if info.get("ready") else f"[缺: {','.join(info.get('missing_seats', []))}]"
             lines.append(f"  - {name:<16} {info.get('label', ''):<18} {tag}")
 
+    if "forge_ready" in diag:
+        f_tag = "[READY]" if diag.get("forge_ready") else "[需导出 DEEPSEEK_RELAY_API_KEY 或 DEEPSEEK_INTRANET_API_KEY]"
+        lines.append(f"\n四阶段全顶配研发流水线 (council forge): {f_tag}")
+
     return "\n".join(lines)
 
 
 SKILL_MD_TEMPLATE = f"""---
 name: council
-description: Invoke llm-council to run multi-model blind architecture deliberation, SycophancyGuard audit, isolated sandbox empirical probes, and Pareto ADR convergence on the current repository.
+description: Invoke llm-council to run 3-vendor frontier architecture blind review (Carbon High + Astra Max + Opus High) or the full 4-stage Forge development pipeline (Review -> Neon XHigh Blueprint -> DeepSeek Flash Max Worktree Coding -> Astra Max Adversarial QA).
 ---
 
-# `/council` — 多模型自动收敛与战情室技能
+# `/council` — 多模型自动收敛会审与四阶段异构研发流水线
 
-当用户输入 `/council <架构方案命题>` 时，在当前仓库根目录调用已安装的 `council` CLI 完成多模型无人值守审议并归档决策报告。
+当用户输入 `/council <命题或开发需求>` 时，可在当前仓库调用已安装的 `council` CLI 执行纯架构会审或完整四阶段研发交付。
 
 ## 推荐调用命令
 
-1. **日常核心档（3 席：Neon + Opus + Sol，默认无头执行）**：
+1. **四阶段全顶配异构研发流水线（推荐：三巨头盲审 -> Neon XHigh 施工图 -> DeepSeek Flash Max 编码 -> Astra Max 对抗测试）**：
+   ```bash
+   council forge "<用户的开发任务>" --workspace .
+   council forge "<用户的开发任务>" --ui --coder-model deepseek-flash --workspace .
+   # 验收通过后一键合入当前工作区：
+   council apply <session_id> --workspace .
+   ```
+2. **三巨头顶配纯架构盲审（3 席：Gemini 4 Carbon High + GPT-6.3 Astra Max + Claude Opus 5.5 High）**：
+   ```bash
+   council "<用户的架构方案命题>" --preset trinity-max --workspace .
+   council "<用户的架构方案命题>" --ui --preset trinity-max --workspace .
+   ```
+3. **日常核心档（3 席：Neon + Opus + Sol）与底层攻坚档（4 席，含 {DEFAULT_SEATS["astra"].display_name}）**：
    ```bash
    council "<用户的架构方案命题>" --preset daily-core --workspace .
-   ```
-2. **启动实时 Web 战情室直播（自动打开浏览器）**：
-   ```bash
-   council "<用户的架构方案命题>" --ui --preset daily-core --workspace .
-   ```
-3. **底层存储/并发/算法攻坚档（4 席，加入 {DEFAULT_SEATS["astra"].display_name}）**：
-   ```bash
    council "<用户的架构方案命题>" --preset deep-systems --workspace .
    ```
-4. **立项与跨子系统满贯档（5 席，加入 Gemini 4 Carbon）**：
-   ```bash
-   council "<用户的架构方案命题>" --preset architecture-5 --workspace .
-   ```
-5. **通道探活与断点续跑**：
+4. **通道探活与断点续跑**：
    ```bash
    council doctor
    council resume <session_id> --workspace .
@@ -1135,10 +1380,11 @@ description: Invoke llm-council to run multi-model blind architecture deliberati
 
 ## 输出归档产物
 
-收敛完成后将在 `.council/<session_id>/`（或 `--out-dir`）生成三份独立产物：
-- `FINAL_CONSENSUS.md`：MADR / ADR 格式终版架构共识文档（`PARETO_FORK` 含公共主干、双路线规格与量化反转阈值）。
-- `council_trace.json`：完整结构化审议轨迹、探针回执与相邻草案行级 Diff。
-- `war_room.html`：内嵌完整轨迹数据的零后端依赖单文件静态战情室，可直接随 PR 归档或在任意浏览器离线打开复盘。
+完成后将在 `.council/<session_id>/`（或 `--out-dir`）生成独立归档产物：
+- `FINAL_CONSENSUS.md`：MADR / ADR 格式终版架构共识文档。
+- `FORGE_REPORT.md`（`forge` 模式）：自带 YAML Frontmatter 的四阶段全链路复盘笔记（可直接归入 Obsidian 知识库）。
+- `IMPLEMENTATION_BLUEPRINT.json` & `implementation.diff`（`forge` 模式）：强类型施工图与通过对抗测试的完整补丁。
+- `council_trace.json` & `war_room.html`：完整结构化轨迹与零后端依赖单文件离线战情室。
 """
 
 
@@ -1267,6 +1513,143 @@ def _run_with_ui(
     return 0
 
 
+def _run_forge_with_ui(
+    *,
+    question: str,
+    workspace_dir: Path,
+    preset: str | None,
+    seat_ids: list[str] | None,
+    coder_model: str | None,
+    pause_on_pareto: bool | None,
+    out_dir: Path | None,
+    max_rounds: int,
+    max_fix_loops: int,
+    host: str,
+    port: int,
+    no_browser: bool,
+    config_path: Path | None,
+) -> int:
+    """Start local FastAPI War Room server, launch the 4-stage Forge pipeline immediately, and serve SSE."""
+    resolved_ws = workspace_dir.resolve()
+    cfg = load_config(config_path)
+    preset_name = preset or cfg.forge.review_preset or "trinity-max"
+    seats, pareto_bias = resolve_seats(preset_name=preset_name, custom_seat_ids=seat_ids, cfg=cfg)
+    review_providers = [create_provider(seat, cfg) for seat in seats]
+
+    arch_seat, qa_seat = build_forge_auxiliary_seats(cfg)
+    arch_provider = create_provider(arch_seat, cfg)
+    qa_provider = create_provider(qa_seat, cfg)
+    effective_coder = (coder_model or cfg.forge.coder_model or "deepseek-flash").strip()
+    coder_provider = ClaudeBareCoderProvider(
+        coder_model=effective_coder,
+        coder_effort=cfg.forge.coder_effort,
+        router=SmartDeepSeekRouter(cfg.forge.deepseek_routes),
+    )
+    effective_pause = (
+        bool(pause_on_pareto) if pause_on_pareto is not None else bool(cfg.forge.pause_on_pareto)
+    )
+
+    session_id = f"forge-{uuid.uuid4().hex[:12]}"
+    session_out_dir = out_dir.resolve() if out_dir is not None else (resolved_ws / ".council" / session_id)
+    storage = CouncilStorage.for_workspace(resolved_ws)
+    storage.create_session(
+        session_id=session_id,
+        workspace_dir=str(resolved_ws),
+        question=question,
+        preset=preset_name,
+        pareto_bias=pareto_bias.value,
+        status=SessionStatus.RUNNING,
+    )
+    for seat in seats:
+        storage.upsert_seat_session(
+            session_id,
+            SeatRuntimeInfo(
+                seat_id=seat.seat_id,
+                display_name=seat.display_name,
+                cli_type=seat.channel.value,
+                model_id=seat.model_id,
+                role_title=seat.role_title,
+            ),
+        )
+
+    fastapi_app = create_app(
+        workspace_dir=resolved_ws,
+        storage=storage,
+        config_path=config_path,
+        out_dir=out_dir.resolve() if out_dir is not None else None,
+    )
+    app_state = fastapi_app.state.council
+    app_state.session_out_dirs[session_id] = session_out_dir
+    bus = SessionEventBus()
+    app_state.buses[session_id] = bus
+
+    war_room_template = load_war_room_html()
+    original_lifespan = fastapi_app.router.lifespan_context
+
+    @asynccontextmanager
+    async def _startup_lifespan(app_instance: Any):
+        async with original_lifespan(app_instance):
+            async def _on_event(event: CouncilEvent) -> None:
+                _print_cli_event(event)
+                bus.publish(event)
+
+            pipeline = ForgePipelineOrchestrator(
+                review_providers=review_providers,
+                architect_provider=arch_provider,
+                coder_provider=coder_provider,
+                qa_provider=qa_provider,
+                storage=storage,
+                event_callback=_on_event,
+            )
+
+            async def _bg() -> None:
+                try:
+                    await pipeline.run_pipeline(
+                        question=question,
+                        workspace_dir=resolved_ws,
+                        preset=preset_name,
+                        pareto_bias=pareto_bias,
+                        max_rounds=max_rounds,
+                        max_fix_loops=max_fix_loops,
+                        pause_on_pareto=effective_pause,
+                        session_id=session_id,
+                        out_dir=session_out_dir,
+                        war_room_template=war_room_template,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    storage.update_session_status(session_id, SessionStatus.FAILED)
+                    storage.checkpoint_and_sync()
+                    bus.publish(
+                        CouncilEvent(
+                            event_type="error",
+                            session_id=session_id,
+                            round_num=0,
+                            payload={"fatal": True, "error": str(exc)},
+                        )
+                    )
+                finally:
+                    bus.close()
+
+            task = asyncio.create_task(_bg(), name=f"council-ui-forge-{session_id}")
+            app_state.tasks[session_id] = task
+            yield
+
+    fastapi_app.router.lifespan_context = _startup_lifespan
+
+    url = f"http://{host}:{port}/?session_id={session_id}"
+    _safe_print(f"[UI] 四阶段研发战情室已启动：{url}")
+    if not no_browser:
+        _open_browser_later(url)
+
+    try:
+        uvicorn.run(fastapi_app, host=host, port=port, log_level="warning")
+    finally:
+        storage.close()
+    return 0
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="council",
@@ -1327,6 +1710,58 @@ def _build_parser() -> argparse.ArgumentParser:
     p_demo.add_argument("--host", default="127.0.0.1", help="Web 战情室监听地址")
     p_demo.add_argument("--port", type=int, default=7860, help="Web 战情室端口")
     p_demo.add_argument("--no-browser", action="store_true", help="不自动弹出浏览器")
+
+    # council forge
+    p_forge = subparsers.add_parser(
+        "forge",
+        help="发起四阶段异构研发流水线 (三巨头盲审 -> Neon XHigh 施工图 -> DeepSeek 隔离编码 -> Astra Max 对抗测试)",
+    )
+    p_forge.add_argument("question", help="研发任务或架构改造需求")
+    p_forge.add_argument("--ui", action="store_true", help="启动本地实时 Web 战情室并打开浏览器")
+    p_forge.add_argument(
+        "--preset",
+        choices=list(PRESETS.keys()),
+        default=None,
+        help="Stage 1 会审预设（默认 trinity-max）",
+    )
+    p_forge.add_argument("--seats", default=None, help="自定义 Stage 1 会审席位（逗号分隔）")
+    p_forge.add_argument(
+        "--coder-model",
+        default=None,
+        help="Stage 3 网关编码模型（默认 deepseek-flash，可切换 deepseek-pro 等）",
+    )
+    p_forge.add_argument(
+        "--pause-on-pareto",
+        action="store_true",
+        help="当 Stage 1 出现帕累托路线分歧时暂停，等待人工选定路线后再进入编码",
+    )
+    p_forge.add_argument("--max-rounds", type=int, default=6, help="Stage 1 最大盲审轮数（默认 6）")
+    p_forge.add_argument("--max-fix-loops", type=int, default=3, help="Stage 3<->4 最大自动热修轮数（默认 3）")
+    p_forge.add_argument("--seat-timeout", type=float, default=None, help="单席位超时秒数")
+    p_forge.add_argument("--workspace", default=".", help="目标代码仓库目录（默认当前目录）")
+    p_forge.add_argument("--out-dir", default=None, help="导出归档目录（默认 <workspace>/.council/<session_id>）")
+    p_forge.add_argument("--host", default="127.0.0.1", help="Web 战情室监听地址")
+    p_forge.add_argument("--port", type=int, default=7860, help="Web 战情室端口")
+    p_forge.add_argument("--no-browser", action="store_true", help="启动 --ui 时不自动弹出浏览器")
+    p_forge.add_argument("--config", default=None, help="指定 providers.toml 配置文件路径")
+
+    # council forge-resume
+    p_fresume = subparsers.add_parser("forge-resume", help="从断点幂等续跑四阶段研发流水线会话")
+    p_fresume.add_argument("session_id", help="需续跑的 Forge 会话 ID")
+    p_fresume.add_argument("--coder-model", default=None, help="可选覆盖 Stage 3 编码模型")
+    p_fresume.add_argument("--workspace", default=".", help="目标代码仓库目录")
+    p_fresume.add_argument("--out-dir", default=None, help="导出归档目录")
+    p_fresume.add_argument("--max-rounds", type=int, default=6, help="最大审议轮数")
+    p_fresume.add_argument("--max-fix-loops", type=int, default=None, help="最大自动热修轮数")
+    p_fresume.add_argument("--seat-timeout", type=float, default=None, help="单席位超时秒数")
+    p_fresume.add_argument("--config", default=None, help="指定 providers.toml 配置文件路径")
+
+    # council apply
+    p_apply = subparsers.add_parser("apply", help="将通过 Stage 4 对抗验收的隔离工作树改动合入目标工作区")
+    p_apply.add_argument("session_id", help="已通过验收的 Forge 会话 ID")
+    p_apply.add_argument("--workspace", default=".", help="目标代码仓库目录")
+    p_apply.add_argument("--out-dir", default=None, help="会话归档目录")
+    p_apply.add_argument("--force", action="store_true", help="即使未达 COMPLETED 状态也强制应用当前变更")
 
     # council install-skill
     p_skill = subparsers.add_parser(
@@ -1483,6 +1918,123 @@ def main(argv: Sequence[str] | None = None) -> int:
         _safe_print(f"  - war_room.html      : {exported_dir / 'war_room.html'}")
         return 2 if trace.status == SessionStatus.PAUSED_QUORUM_FAILURE else 0
 
+    if cmd == "forge":
+        if getattr(args, "seat_timeout", None) is not None and args.seat_timeout > 0:
+            os.environ["COUNCIL_SEAT_TIMEOUT_SEC"] = str(args.seat_timeout)
+        ws = Path(args.workspace).resolve()
+        out_path = Path(args.out_dir) if args.out_dir else None
+        cfg_path = Path(args.config) if args.config else None
+        seat_ids = _parse_seats_arg(args.seats)
+        pause_flag = True if args.pause_on_pareto else None
+
+        if args.ui:
+            return _run_forge_with_ui(
+                question=args.question,
+                workspace_dir=ws,
+                preset=args.preset,
+                seat_ids=seat_ids,
+                coder_model=args.coder_model,
+                pause_on_pareto=pause_flag,
+                out_dir=out_path,
+                max_rounds=args.max_rounds,
+                max_fix_loops=args.max_fix_loops,
+                host=args.host,
+                port=args.port,
+                no_browser=bool(args.no_browser),
+                config_path=cfg_path,
+            )
+
+        trace, exported_dir = asyncio.run(
+            run_headless_forge(
+                question=args.question,
+                workspace_dir=ws,
+                preset=args.preset,
+                seat_ids=seat_ids,
+                coder_model=args.coder_model,
+                pause_on_pareto=pause_flag,
+                max_rounds=args.max_rounds,
+                max_fix_loops=args.max_fix_loops,
+                out_dir=out_path,
+                config_path=cfg_path,
+            )
+        )
+        _safe_print("\n导出四阶段归档产物：")
+        _safe_print(f"  - FINAL_CONSENSUS.md          : {exported_dir / 'FINAL_CONSENSUS.md'}")
+        _safe_print(f"  - FORGE_REPORT.md (Obsidian)  : {exported_dir / 'FORGE_REPORT.md'}")
+        _safe_print(f"  - IMPLEMENTATION_BLUEPRINT.json: {exported_dir / 'IMPLEMENTATION_BLUEPRINT.json'}")
+        _safe_print(f"  - implementation.diff         : {exported_dir / 'implementation.diff'}")
+        _safe_print(f"  - war_room.html               : {exported_dir / 'war_room.html'}")
+        if trace.status == SessionStatus.FORGE_COMPLETED:
+            _safe_print(
+                f"\n[APPLY] 对抗测试已全绿灯通过！执行以下命令一键合入主工作区：\n"
+                f"  council apply {trace.session_id} --workspace \"{ws}\""
+            )
+            return 0
+        if trace.status in {SessionStatus.PAUSED_QUORUM_FAILURE, SessionStatus.PAUSED_PARETO_APPROVAL}:
+            _safe_print(
+                f"\n[RESUME] 待恢复或拍板后执行：council forge-resume {trace.session_id} --workspace \"{ws}\""
+            )
+            return 2
+        return 1
+
+    if cmd == "forge-resume":
+        if getattr(args, "seat_timeout", None) is not None and args.seat_timeout > 0:
+            os.environ["COUNCIL_SEAT_TIMEOUT_SEC"] = str(args.seat_timeout)
+        ws = Path(args.workspace).resolve()
+        out_path = Path(args.out_dir) if args.out_dir else None
+        cfg_path = Path(args.config) if args.config else None
+        try:
+            trace, exported_dir = asyncio.run(
+                resume_headless_forge(
+                    session_id=args.session_id,
+                    workspace_dir=ws,
+                    coder_model=args.coder_model,
+                    max_rounds=args.max_rounds,
+                    max_fix_loops=args.max_fix_loops,
+                    out_dir=out_path,
+                    config_path=cfg_path,
+                )
+            )
+        except (FileNotFoundError, KeyError) as exc:
+            _safe_print(f"[ERROR] {exc}", file=sys.stderr)
+            return 1
+
+        _safe_print("\nForge 续跑结束，归档目录：" + str(exported_dir))
+        if trace.status == SessionStatus.FORGE_COMPLETED:
+            return 0
+        if trace.status in {SessionStatus.PAUSED_QUORUM_FAILURE, SessionStatus.PAUSED_PARETO_APPROVAL}:
+            return 2
+        return 1
+
+    if cmd == "apply":
+        ws = Path(args.workspace).resolve()
+        out_path = Path(args.out_dir) if args.out_dir else None
+        try:
+            storage, export_dir = _resolve_resume_storage(args.session_id, ws, out_path)
+            try:
+                res = asyncio.run(
+                    apply_forge_to_workspace(
+                        args.session_id,
+                        ws,
+                        storage,
+                        out_dir=export_dir,
+                        war_room_template=load_war_room_html(),
+                        allow_unverified=bool(args.force),
+                    )
+                )
+            finally:
+                storage.close()
+        except (FileNotFoundError, KeyError, ValueError, RuntimeError) as exc:
+            _safe_print(f"[ERROR] {exc}", file=sys.stderr)
+            return 1
+
+        _safe_print(f"[OK] 已将会话 {args.session_id} 的验证变更合入工作区：{ws}")
+        for fp in res.get("applied_files") or []:
+            _safe_print(f"  + {fp}")
+        for fp in res.get("deleted_files") or []:
+            _safe_print(f"  - {fp}")
+        return 0
+
     parser.print_help()
     return 0
 
@@ -1492,8 +2044,10 @@ __all__ = [
     "SKILL_MD_TEMPLATE",
     "install_skill_command",
     "main",
+    "resume_headless_forge",
     "resume_headless_session",
     "run_demo_session",
+    "run_headless_forge",
     "run_headless_session",
 ]
 

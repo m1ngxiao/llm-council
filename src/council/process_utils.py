@@ -40,6 +40,7 @@ async def _drain_stream(
     stream: asyncio.StreamReader | None,
     chunks: list[str],
     on_line: Callable[[str], Any] | None,
+    on_activity: Callable[[], None] | None = None,
 ) -> None:
     """Incrementally decode UTF-8 chunks without line-length limits and emit lines."""
     if stream is None:
@@ -52,6 +53,8 @@ async def _drain_stream(
         data = await stream.read(_READ_CHUNK_BYTES)
         if not data:
             break
+        if on_activity is not None:
+            on_activity()
         text = decoder.decode(data, final=False)
         if not text:
             continue
@@ -198,8 +201,15 @@ async def run_managed_process(
     env: Mapping[str, str] | None = None,
     on_stdout_line: Callable[[str], Any] | None = None,
     on_stderr_line: Callable[[str], Any] | None = None,
+    *,
+    idle_timeout_sec: float | None = None,
 ) -> ProcessResult:
     """Run a subprocess in an isolated process group with streaming output and safe teardown.
+
+    When ``idle_timeout_sec`` is set (> 0), acts as a streaming heartbeat watchdog:
+    as long as stdout/stderr continues producing chunks, execution extends up to ``timeout_sec``
+    (max wall-clock ceiling); if the process goes completely silent for ``idle_timeout_sec``,
+    it is terminated cleanly.
 
     Windows uses CREATE_NEW_PROCESS_GROUP + ``taskkill /T /F /PID`` (+ ``proc.kill()`` fallback).
     POSIX uses ``start_new_session=True`` + ``os.killpg(pid, SIGTERM)`` -> grace -> ``SIGKILL``.
@@ -222,19 +232,59 @@ async def run_managed_process(
         spawn_kwargs["start_new_session"] = True
 
     started_at = time.monotonic()
+    last_activity_at = started_at
+
+    def _touch_activity() -> None:
+        nonlocal last_activity_at
+        last_activity_at = time.monotonic()
+
     proc = await asyncio.create_subprocess_exec(*argv_list, **spawn_kwargs)
 
     stdout_chunks: list[str] = []
     stderr_chunks: list[str] = []
 
-    stdout_task = asyncio.create_task(_drain_stream(proc.stdout, stdout_chunks, on_stdout_line))
-    stderr_task = asyncio.create_task(_drain_stream(proc.stderr, stderr_chunks, on_stderr_line))
+    stdout_task = asyncio.create_task(
+        _drain_stream(proc.stdout, stdout_chunks, on_stdout_line, _touch_activity)
+    )
+    stderr_task = asyncio.create_task(
+        _drain_stream(proc.stderr, stderr_chunks, on_stderr_line, _touch_activity)
+    )
     wait_task = asyncio.create_task(proc.wait())
     all_done = asyncio.gather(stdout_task, stderr_task, wait_task)
 
+    async def _await_with_watchdog() -> None:
+        assert idle_timeout_sec is not None and idle_timeout_sec > 0
+        poll_interval = max(0.02, min(0.5, idle_timeout_sec / 4.0))
+        shielded = asyncio.shield(all_done)
+        while not all_done.done():
+            now = time.monotonic()
+            idle_remaining = idle_timeout_sec - (now - last_activity_at)
+            if idle_remaining <= 0:
+                raise asyncio.TimeoutError("Subprocess exceeded idle heartbeat timeout")
+            wait_slice = min(poll_interval, idle_remaining)
+            if timeout_sec is not None and timeout_sec > 0:
+                wall_remaining = timeout_sec - (now - started_at)
+                if wall_remaining <= 0:
+                    raise asyncio.TimeoutError("Subprocess exceeded maximum wall-clock timeout")
+                wait_slice = min(wait_slice, wall_remaining)
+            try:
+                await asyncio.wait_for(asyncio.shield(shielded), timeout=wait_slice)
+                return
+            except asyncio.TimeoutError:
+                if all_done.done():
+                    return
+                now_after = time.monotonic()
+                if (now_after - last_activity_at) >= idle_timeout_sec:
+                    raise
+                if timeout_sec is not None and timeout_sec > 0 and (now_after - started_at) >= timeout_sec:
+                    raise
+
     timed_out = False
     try:
-        if timeout_sec is not None and timeout_sec > 0:
+        if idle_timeout_sec is not None and idle_timeout_sec > 0:
+            await _await_with_watchdog()
+            await all_done
+        elif timeout_sec is not None and timeout_sec > 0:
             await asyncio.wait_for(asyncio.shield(all_done), timeout=timeout_sec)
         else:
             await all_done

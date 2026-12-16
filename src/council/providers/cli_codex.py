@@ -9,7 +9,7 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from council.config import SeatConfig
 from council.providers.base import (
@@ -24,8 +24,10 @@ from council.providers.base import (
 )
 from council.schemas import (
     Ballot,
+    ImplementationBlueprint,
     InitialProposal,
     ProbeAuditResult,
+    QAVerdict,
     TokenUsage,
 )
 
@@ -156,6 +158,7 @@ class CodexCliProvider(SeatProvider):
         *,
         binary: str | Sequence[str] = "codex",
         timeout_sec: float | None = None,
+        idle_timeout_sec: float | None = None,
         env: Mapping[str, str] | None = None,
         is_windows: bool | None = None,
     ) -> None:
@@ -165,7 +168,17 @@ class CodexCliProvider(SeatProvider):
         )
         if not self._binary_prefix:
             raise ValueError("binary must not be empty")
-        self.timeout_sec: float = float(timeout_sec) if timeout_sec is not None else _default_seat_timeout()
+        has_env_timeout = bool(os.environ.get("COUNCIL_SEAT_TIMEOUT_SEC", "").strip())
+        is_deep_effort = (seat.effort or "").strip().lower() in {"xhigh", "max"}
+        if timeout_sec is not None:
+            self.timeout_sec = float(timeout_sec)
+            self.idle_timeout_sec = float(idle_timeout_sec) if idle_timeout_sec is not None else None
+        elif is_deep_effort and not has_env_timeout:
+            self.timeout_sec = 3600.0
+            self.idle_timeout_sec = float(idle_timeout_sec) if idle_timeout_sec is not None else 600.0
+        else:
+            self.timeout_sec = _default_seat_timeout()
+            self.idle_timeout_sec = float(idle_timeout_sec) if idle_timeout_sec is not None else None
         self.env: dict[str, str] | None = dict(env) if env is not None else None
         self.is_windows: bool = (os.name == "nt") if is_windows is None else bool(is_windows)
 
@@ -177,6 +190,7 @@ class CodexCliProvider(SeatProvider):
         schema_file: Path | None = None,
         thread_id: str | None = None,
         use_remote_session: bool = True,
+        sandbox_mode: Literal["read-only", "workspace-write"] = "read-only",
     ) -> list[str]:
         """Build exact `codex exec` (Round 1) or `codex exec resume` (Round 2+) argv."""
         effort = self.seat.effort or "high"
@@ -198,7 +212,7 @@ class CodexCliProvider(SeatProvider):
 
         if resume_id:
             # `codex exec resume` does NOT accept `--sandbox` or `-C` (cwd is passed via subprocess).
-            # Always attach `-m`, `-c model_reasoning_effort=...`, and `-c sandbox_mode="read-only"`
+            # Always attach `-m`, `-c model_reasoning_effort=...`, and `-c sandbox_mode=...`
             # to prevent codex#32061 model fallback and prevent inheriting danger-full-access.
             argv: list[str] = [
                 *self._binary_prefix,
@@ -209,7 +223,7 @@ class CodexCliProvider(SeatProvider):
                 "-c",
                 f'model_reasoning_effort="{effort}"',
                 "-c",
-                'sandbox_mode="read-only"',
+                f'sandbox_mode="{sandbox_mode}"',
                 *win_overrides,
                 "--skip-git-repo-check",
             ]
@@ -227,7 +241,7 @@ class CodexCliProvider(SeatProvider):
             f'model_reasoning_effort="{effort}"',
             *win_overrides,
             "--sandbox",
-            "read-only",
+            sandbox_mode,
             "-C",
             str(workspace_dir),
             "--skip-git-repo-check",
@@ -245,6 +259,7 @@ class CodexCliProvider(SeatProvider):
         schema: dict[str, Any] | None = None,
         heartbeat: HeartbeatCallback | None = None,
         use_remote_session: bool = True,
+        sandbox_mode: Literal["read-only", "workspace-write"] = "read-only",
     ) -> _CodexTurnResult:
         workspace = Path(workspace_dir)
         schema_path: Path | None = None
@@ -337,14 +352,17 @@ class CodexCliProvider(SeatProvider):
                 workspace,
                 schema_file=schema_path,
                 use_remote_session=use_remote_session,
+                sandbox_mode=sandbox_mode,
             )
-            proc_res = await _run_process(
-                argv,
-                cwd=workspace,
-                timeout_sec=self.timeout_sec,
-                env=self.env,
-                on_stdout_line=_on_stdout_line,
-            )
+            proc_kwargs: dict[str, Any] = {
+                "cwd": workspace,
+                "timeout_sec": self.timeout_sec,
+                "env": self.env,
+                "on_stdout_line": _on_stdout_line,
+            }
+            if self.idle_timeout_sec is not None:
+                proc_kwargs["idle_timeout_sec"] = self.idle_timeout_sec
+            proc_res = await _run_process(argv, **proc_kwargs)
         finally:
             if schema_path is not None:
                 schema_path.unlink(missing_ok=True)
@@ -465,3 +483,39 @@ class CodexCliProvider(SeatProvider):
         )
         payload = normalize_probe_coder_payload(turn.text)
         return payload, turn.usage
+
+    async def compile_blueprint(
+        self,
+        prompt: str,
+        workspace_dir: Path,
+        heartbeat: HeartbeatCallback | None = None,
+    ) -> tuple[ImplementationBlueprint, TokenUsage]:
+        turn = await self._invoke(
+            prompt,
+            Path(workspace_dir),
+            schema=ImplementationBlueprint.strict_json_schema(),
+            heartbeat=heartbeat,
+            use_remote_session=False,
+            sandbox_mode="read-only",
+        )
+        blueprint = ImplementationBlueprint.model_validate(extract_json_dict(turn.text))
+        return blueprint, turn.usage
+
+    async def run_adversarial_qa(
+        self,
+        prompt: str,
+        worktree_dir: Path,
+        heartbeat: HeartbeatCallback | None = None,
+        *,
+        use_remote_session: bool = False,
+    ) -> tuple[QAVerdict, TokenUsage]:
+        turn = await self._invoke(
+            prompt,
+            Path(worktree_dir),
+            schema=QAVerdict.strict_json_schema(),
+            heartbeat=heartbeat,
+            use_remote_session=use_remote_session,
+            sandbox_mode="workspace-write",
+        )
+        verdict = QAVerdict.model_validate(extract_json_dict(turn.text))
+        return verdict, turn.usage

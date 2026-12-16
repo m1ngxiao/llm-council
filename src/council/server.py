@@ -21,6 +21,7 @@ from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel, Field, ValidationError, model_validator
 
 from council.config import (
+    DEFAULT_SEATS,
     PRESETS,
     CouncilConfig,
     HttpProviderConfig,
@@ -32,21 +33,33 @@ from council.config import (
     to_sanitized_dict,
 )
 from council.engine.orchestrator import CouncilOrchestrator, adopt_pareto_branch
+from council.engine.pipeline import (
+    CoderProviderProtocol,
+    ForgePipelineOrchestrator,
+    apply_forge_to_workspace,
+)
 from council.process_utils import ProcessResult, run_managed_process
-from council.providers import SeatProvider, create_provider
+from council.providers import (
+    ClaudeBareCoderProvider,
+    SeatProvider,
+    SmartDeepSeekRouter,
+    create_provider,
+)
 from council.schemas import (
     ChannelType,
     CouncilEvent,
     OutcomeType,
+    PipelineStage,
     SeatRuntimeInfo,
     SessionStatus,
 )
 from council.storage import WAR_ROOM_TEMPLATE_PATH, CouncilStorage, load_war_room_html
 
 _SECRET_FIELD_NAMES = frozenset({"api_key", "secret", "token", "access_token", "password"})
-_TERMINAL_SSE_EVENTS = frozenset({"session_completed", "quorum_paused"})
+_TERMINAL_SSE_EVENTS = frozenset({"session_completed", "quorum_paused", "forge_paused_pareto"})
 
 ProviderFactory = Callable[..., SeatProvider]
+CoderFactory = Callable[..., CoderProviderProtocol]
 ProcessRunnerFn = Callable[..., Awaitable[ProcessResult]]
 WhichFn = Callable[[str], str | None]
 
@@ -367,6 +380,48 @@ async def _probe_single_http_provider(
     }
 
 
+async def _probe_claude_cli(
+    *,
+    process_runner: ProcessRunnerFn = run_managed_process,
+    which_fn: WhichFn = shutil.which,
+    timeout_sec: float = 8.0,
+) -> dict[str, Any]:
+    """Probe local `claude --version` for Stage 3 `--bare` DeepSeek coding execution."""
+    binary = which_fn("claude")
+    if not binary:
+        return {
+            "available": False,
+            "ok": False,
+            "installed": False,
+            "path": None,
+            "version": "",
+            "detail": "未在 PATH 中找到 claude 可执行文件 (Stage 3 编码需要 Claude Code CLI)",
+        }
+
+    try:
+        res = await process_runner([binary, "--version"], timeout_sec=timeout_sec)
+    except OSError:
+        return {
+            "available": False,
+            "ok": False,
+            "installed": True,
+            "path": binary,
+            "version": "",
+            "detail": "无法执行 claude --version",
+        }
+
+    version_str = _first_non_empty_line(res.stdout) or _first_non_empty_line(res.stderr)
+    ok = (not res.timed_out) and res.exit_code == 0 and bool(version_str)
+    return {
+        "available": ok,
+        "ok": ok,
+        "installed": True,
+        "path": binary,
+        "version": version_str if ok else "",
+        "detail": f"{version_str} · 支持 --bare 无头隔离编码" if ok else "claude 版本检查失败",
+    }
+
+
 async def run_doctor_diagnostics(
     *,
     config_path: Path | None = None,
@@ -376,7 +431,7 @@ async def run_doctor_diagnostics(
     cli_timeout_sec: float = 12.0,
     http_timeout_sec: float = 5.0,
 ) -> dict[str, Any]:
-    """Run async diagnostics across local agy CLI, codex CLI, and configured HTTP providers."""
+    """Run async diagnostics across local agy CLI, codex CLI, claude CLI, DeepSeek routes, and HTTP providers."""
     cfg = load_config(config_path)
 
     agy_task = _probe_agy_cli(
@@ -389,6 +444,17 @@ async def run_doctor_diagnostics(
         which_fn=which_fn,
         timeout_sec=min(cli_timeout_sec, 10.0),
     )
+    claude_task = _probe_claude_cli(
+        process_runner=process_runner,
+        which_fn=which_fn,
+        timeout_sec=min(cli_timeout_sec, 8.0),
+    )
+    ds_router = SmartDeepSeekRouter(
+        cfg.forge.deepseek_routes,
+        http_transport=http_transport,
+        probe_timeout_sec=min(1.5, http_timeout_sec),
+    )
+    ds_task = ds_router.probe_all_routes()
     http_tasks = [
         _probe_single_http_provider(
             prov,
@@ -398,10 +464,12 @@ async def run_doctor_diagnostics(
         for prov in cfg.providers
     ]
 
-    results = await asyncio.gather(agy_task, codex_task, *http_tasks)
+    results = await asyncio.gather(agy_task, codex_task, claude_task, ds_task, *http_tasks)
     agy_info = results[0]
     codex_info = results[1]
-    http_infos = list(results[2:])
+    claude_info = results[2]
+    deepseek_routes = list(results[3])
+    http_infos = list(results[4:])
 
     http_by_name = {info["name"]: info for info in http_infos}
     agy_canonical = set(agy_info.get("canonical_models") or [])
@@ -481,9 +549,16 @@ async def run_doctor_diagnostics(
         for name, preset in PRESETS.items()
     }
 
+    trinity_ready = bool(presets_status.get("trinity-max", {}).get("ready"))
+    any_ds_key = any(bool(r.get("api_key_present")) for r in deepseek_routes)
+    forge_ready = trinity_ready and bool(agy_info["available"]) and bool(codex_info["available"]) and bool(claude_info["available"]) and any_ds_key
+
     return {
         "agy": agy_info,
         "codex": codex_info,
+        "claude_code": claude_info,
+        "deepseek_routes": deepseek_routes,
+        "forge_ready": forge_ready,
         "http_providers": http_infos,
         "available_seats": available_seats,
         "unavailable_seats": unavailable_seats,
@@ -505,7 +580,7 @@ def _strip_secret_fields(obj: Any) -> Any:
 
 
 class CreateSessionRequest(BaseModel):
-    """POST /api/sessions request body."""
+    """POST /api/sessions request body (supports both Stage 1 review and 4-stage forge)."""
 
     question: str = Field(..., min_length=1)
     workspace_dir: str | None = None
@@ -513,6 +588,10 @@ class CreateSessionRequest(BaseModel):
     custom_seats: list[str] | None = None
     max_rounds: int = Field(default=6, ge=1, le=20)
     out_dir: str | None = None
+    mode: Literal["review", "forge"] = "review"
+    coder_model: str | None = None
+    pause_on_pareto: bool | None = None
+    max_fix_loops: int = Field(default=3, ge=1, le=10)
 
 
 class AdoptBranchRequest(BaseModel):
@@ -575,6 +654,40 @@ def _is_closing_event(event: CouncilEvent) -> bool:
     return False
 
 
+def _default_coder_factory(coder_model: str, cfg: CouncilConfig) -> CoderProviderProtocol:
+    router = SmartDeepSeekRouter(cfg.forge.deepseek_routes)
+    return ClaudeBareCoderProvider(
+        coder_model=coder_model,
+        coder_effort=cfg.forge.coder_effort,
+        router=router,
+    )
+
+
+def build_forge_auxiliary_seats(cfg: CouncilConfig) -> tuple[SeatConfig, SeatConfig]:
+    """Build Stage 2 (`Gemini 4 Neon xhigh`) and Stage 4 (`GPT-6.3 Astra max`) SeatConfigs."""
+    architect_seat = DEFAULT_SEATS["neon"].model_copy(
+        update={
+            "seat_id": "forge_architect",
+            "display_name": "Gemini 4 Neon (XHigh)",
+            "model_id": cfg.forge.architect_model,
+            "effort": cfg.forge.architect_effort,
+            "allow_unsafe_max_effort": True,
+            "role_title": "Stage 2 施工图强契约编译官",
+        }
+    )
+    qa_seat = DEFAULT_SEATS["astra"].model_copy(
+        update={
+            "seat_id": "forge_qa",
+            "display_name": "GPT-6.3 Astra (Max QA)",
+            "model_id": cfg.forge.qa_model,
+            "effort": cfg.forge.qa_effort,
+            "allow_unsafe_max_effort": True,
+            "role_title": "Stage 4 测改分离对抗验收官",
+        }
+    )
+    return architect_seat, qa_seat
+
+
 class CouncilAppState:
     """Mutable runtime container attached to a FastAPI application instance."""
 
@@ -585,6 +698,7 @@ class CouncilAppState:
         storage: CouncilStorage | None = None,
         config_path: Path | None = None,
         provider_factory: ProviderFactory | None = None,
+        coder_factory: CoderFactory | None = None,
         out_dir: Path | None = None,
         process_runner: ProcessRunnerFn = run_managed_process,
         which_fn: WhichFn = shutil.which,
@@ -595,6 +709,7 @@ class CouncilAppState:
         self._owns_storage: bool = storage is None
         self.config_path: Path | None = Path(config_path) if config_path is not None else None
         self.provider_factory: ProviderFactory = provider_factory or create_provider
+        self.coder_factory: CoderFactory = coder_factory or _default_coder_factory
         self.default_out_dir: Path | None = Path(out_dir) if out_dir is not None else None
         self.process_runner: ProcessRunnerFn = process_runner
         self.which_fn: WhichFn = which_fn
@@ -640,6 +755,7 @@ def create_app(
     config_path: Path | None = None,
     provider_factory: ProviderFactory | None = None,
     *,
+    coder_factory: CoderFactory | None = None,
     out_dir: Path | None = None,
     process_runner: ProcessRunnerFn = run_managed_process,
     which_fn: WhichFn = shutil.which,
@@ -651,6 +767,7 @@ def create_app(
         storage=storage,
         config_path=config_path,
         provider_factory=provider_factory,
+        coder_factory=coder_factory,
         out_dir=out_dir,
         process_runner=process_runner,
         which_fn=which_fn,
@@ -748,7 +865,9 @@ def create_app(
             target_ws = app_state.workspace_dir
 
         cfg = load_config(app_state.config_path)
-        preset_name = (req.preset or cfg.default_preset or "daily-core").strip()
+        is_forge = req.mode == "forge"
+        default_preset = cfg.forge.review_preset if is_forge else (cfg.default_preset or "daily-core")
+        preset_name = (req.preset or default_preset).strip()
         if preset_name not in PRESETS:
             raise HTTPException(
                 status_code=422,
@@ -769,10 +888,17 @@ def create_app(
                 _invoke_provider_factory(app_state.provider_factory, seat, cfg)
                 for seat in seats
             ]
+            if is_forge:
+                arch_seat, qa_seat = build_forge_auxiliary_seats(cfg)
+                arch_provider = _invoke_provider_factory(app_state.provider_factory, arch_seat, cfg)
+                qa_provider = _invoke_provider_factory(app_state.provider_factory, qa_seat, cfg)
+                chosen_coder_model = (req.coder_model or cfg.forge.coder_model or "deepseek-flash").strip()
+                coder_provider = app_state.coder_factory(chosen_coder_model, cfg)
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=422, detail=f"Failed to initialize seat providers: {exc}") from exc
 
-        session_id = f"council-{uuid.uuid4().hex[:12]}"
+        prefix = "forge" if is_forge else "council"
+        session_id = f"{prefix}-{uuid.uuid4().hex[:12]}"
         session_out_dir = app_state.resolve_session_out_dir(
             session_id,
             target_ws,
@@ -808,42 +934,90 @@ def create_app(
         async def _on_event(event: CouncilEvent) -> None:
             bus.publish(event)
 
-        orchestrator = CouncilOrchestrator(
-            providers=providers,
-            storage=store,
-            event_callback=_on_event,
-        )
+        if is_forge:
+            pause_pareto = (
+                bool(req.pause_on_pareto)
+                if req.pause_on_pareto is not None
+                else bool(cfg.forge.pause_on_pareto)
+            )
+            forge_orchestrator = ForgePipelineOrchestrator(
+                review_providers=providers,
+                architect_provider=arch_provider,
+                coder_provider=coder_provider,
+                qa_provider=qa_provider,
+                storage=store,
+                event_callback=_on_event,
+            )
 
-        async def _run_background() -> None:
-            try:
-                await orchestrator.run_session(
-                    question=question,
-                    workspace_dir=target_ws,
-                    preset=preset_name,
-                    pareto_bias=pareto_bias,
-                    max_rounds=req.max_rounds,
-                    session_id=session_id,
-                    out_dir=session_out_dir,
-                    war_room_template=war_room_template,
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001
+            async def _run_background() -> None:
                 try:
-                    store.update_session_status(session_id, SessionStatus.FAILED)
-                    store.checkpoint_and_sync()
-                except Exception:  # noqa: BLE001
-                    pass
-                bus.publish(
-                    CouncilEvent(
-                        event_type="error",
+                    await forge_orchestrator.run_pipeline(
+                        question=question,
+                        workspace_dir=target_ws,
+                        preset=preset_name,
+                        pareto_bias=pareto_bias,
+                        max_rounds=req.max_rounds,
+                        max_fix_loops=req.max_fix_loops,
+                        pause_on_pareto=pause_pareto,
                         session_id=session_id,
-                        round_num=0,
-                        payload={"fatal": True, "error": str(exc)},
+                        out_dir=session_out_dir,
+                        war_room_template=war_room_template,
                     )
-                )
-            finally:
-                bus.close()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    try:
+                        store.update_session_status(session_id, SessionStatus.FAILED)
+                        store.checkpoint_and_sync()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    bus.publish(
+                        CouncilEvent(
+                            event_type="error",
+                            session_id=session_id,
+                            round_num=0,
+                            payload={"fatal": True, "error": str(exc)},
+                        )
+                    )
+                finally:
+                    bus.close()
+        else:
+            orchestrator = CouncilOrchestrator(
+                providers=providers,
+                storage=store,
+                event_callback=_on_event,
+            )
+
+            async def _run_background() -> None:
+                try:
+                    await orchestrator.run_session(
+                        question=question,
+                        workspace_dir=target_ws,
+                        preset=preset_name,
+                        pareto_bias=pareto_bias,
+                        max_rounds=req.max_rounds,
+                        session_id=session_id,
+                        out_dir=session_out_dir,
+                        war_room_template=war_room_template,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    try:
+                        store.update_session_status(session_id, SessionStatus.FAILED)
+                        store.checkpoint_and_sync()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    bus.publish(
+                        CouncilEvent(
+                            event_type="error",
+                            session_id=session_id,
+                            round_num=0,
+                            payload={"fatal": True, "error": str(exc)},
+                        )
+                    )
+                finally:
+                    bus.close()
 
         task = asyncio.create_task(_run_background(), name=f"council-session-{session_id}")
         app_state.tasks[session_id] = task
@@ -991,6 +1165,44 @@ def create_app(
 
         reloaded = store.load_session_trace(session_id) or updated
         return reloaded.model_dump(mode="json")
+
+    @fastapi_app.post("/api/sessions/{session_id}/apply-forge")
+    async def api_apply_forge(session_id: str) -> dict[str, Any]:
+        store = app_state.get_storage()
+        trace = store.load_session_trace(session_id)
+        if trace is None or trace.forge is None:
+            raise HTTPException(status_code=404, detail=f"Forge session not found: {session_id}")
+        if trace.forge.current_stage != PipelineStage.COMPLETED:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Forge session has not passed Stage 4 QA (current_stage={trace.forge.current_stage.value})",
+            )
+
+        session_out_dir = app_state.resolve_session_out_dir(
+            session_id,
+            Path(trace.workspace_dir),
+        )
+        try:
+            result = await apply_forge_to_workspace(
+                session_id,
+                Path(trace.workspace_dir),
+                store,
+                out_dir=session_out_dir,
+                war_room_template=load_war_room_html(),
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        bus = app_state.buses.get(session_id)
+        if bus is not None:
+            bus.publish(
+                CouncilEvent(
+                    event_type="forge_applied",
+                    session_id=session_id,
+                    payload=result,
+                )
+            )
+        return result
 
     return fastapi_app
 

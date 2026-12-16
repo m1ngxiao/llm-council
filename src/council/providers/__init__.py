@@ -23,6 +23,13 @@ from council.providers.cli_agy import (
     AgyCliProvider,
     resolve_agy_model,
 )
+from council.providers.cli_claude_coder import (
+    ClaudeBareCoderProvider,
+    ClaudeCoderTurnResult,
+    SelectedDeepSeekRoute,
+    SmartDeepSeekRouter,
+    scrub_secrets,
+)
 from council.providers.cli_codex import CodexCliProvider
 from council.providers.http_openai import (
     OpenAiHttpProvider,
@@ -64,11 +71,15 @@ def create_provider(
 __all__ = [
     "AGY_MODEL_ALIASES",
     "AgyCliProvider",
+    "ClaudeBareCoderProvider",
+    "ClaudeCoderTurnResult",
     "CodexCliProvider",
     "HeartbeatCallback",
     "OpenAiHttpProvider",
     "ProviderError",
     "SeatProvider",
+    "SelectedDeepSeekRoute",
+    "SmartDeepSeekRouter",
     "create_provider",
     "execute_repo_tool",
     "extract_json_dict",
@@ -77,4 +88,5 @@ __all__ = [
     "read_repo_file",
     "resolve_agy_model",
     "resolve_safe_repo_path",
+    "scrub_secrets",
 ]

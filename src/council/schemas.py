@@ -52,7 +52,7 @@ class OutcomeType(str, Enum):
 
 
 class SessionStatus(str, Enum):
-    """Lifecycle states of a council deliberation session."""
+    """Lifecycle states of a council deliberation or forge pipeline session."""
 
     RUNNING = "RUNNING"
     CONVERGED_UNANIMOUS = "CONVERGED_UNANIMOUS"
@@ -60,7 +60,29 @@ class SessionStatus(str, Enum):
     CONVERGED_PARETO_FORK = "CONVERGED_PARETO_FORK"
     MAX_ROUNDS_REACHED = "MAX_ROUNDS_REACHED"
     PAUSED_QUORUM_FAILURE = "PAUSED_QUORUM_FAILURE"
+    PAUSED_PARETO_APPROVAL = "PAUSED_PARETO_APPROVAL"
+    FORGE_COMPLETED = "FORGE_COMPLETED"
     FAILED = "FAILED"
+
+
+class PipelineStage(str, Enum):
+    """Four-stage heterogeneous multi-model Forge development lifecycle stages."""
+
+    STAGE1_COUNCIL = "STAGE1_COUNCIL"
+    STAGE2_BLUEPRINT = "STAGE2_BLUEPRINT"
+    STAGE3_CODING = "STAGE3_CODING"
+    STAGE4_QA = "STAGE4_QA"
+    PAUSED_PARETO = "PAUSED_PARETO"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+
+
+class QAVerdictType(str, Enum):
+    """Three-way closed-loop routing verdict from Stage 4 Adversarial QA."""
+
+    PASS = "PASS"
+    FAIL_IMPLEMENTATION_BUG = "FAIL_IMPLEMENTATION_BUG"
+    FAIL_DESIGN_FLAW = "FAIL_DESIGN_FLAW"
 
 
 class ParetoBias(str, Enum):
@@ -77,6 +99,7 @@ class ChannelType(str, Enum):
     AGY = "agy"
     CODEX = "codex"
     HTTP = "http"
+    CLAUDE_CODE = "claude_code"
 
 
 EventType = Literal[
@@ -92,6 +115,16 @@ EventType = Literal[
     "branch_adopted",
     "quorum_paused",
     "session_completed",
+    "forge_stage_started",
+    "blueprint_compiled",
+    "coding_iteration_started",
+    "coding_iteration_completed",
+    "qa_iteration_started",
+    "qa_tamper_reverted",
+    "qa_verdict_submitted",
+    "forge_paused_pareto",
+    "forge_completed",
+    "forge_applied",
     "error",
 ]
 
@@ -322,6 +355,147 @@ class SessionSummary(BaseModel):
     outcome_type: OutcomeType | None = None
     active_branch: str = "main"
     rounds_completed: int = 0
+    is_forge: bool = False
+    forge_stage: PipelineStage | None = None
+
+
+class FileContractSpec(BaseModel):
+    """Exact per-file contract compiled by Stage 2 (Gemini 4 Neon XHigh)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: str
+    action: Literal["modify", "create", "delete"]
+    purpose: str
+    interface_signatures: list[str] = Field(default_factory=list)
+    step_by_step_instructions: str
+
+
+class VerificationCaseSpec(BaseModel):
+    """Mandatory test assertion entry targeting Stage 1 requirements and residual risks."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    case_id: str
+    target_risk_or_requirement: str
+    test_description: str
+    expected_assertion: str
+
+
+class ImplementationBlueprint(BaseModel):
+    """Stage 2 strict JSON implementation blueprint feeding Stage 3 Coder and Stage 4 QA."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    blueprint_title: str
+    architecture_summary: str
+    target_files: list[FileContractSpec] = Field(default_factory=list)
+    invariants: list[str] = Field(default_factory=list)
+    accepted_tradeoffs: list[str] = Field(default_factory=list)
+    verification_matrix: list[VerificationCaseSpec] = Field(default_factory=list)
+    static_check_commands: list[str] = Field(default_factory=list)
+    test_commands: list[str] = Field(default_factory=list)
+
+    @classmethod
+    def strict_json_schema(cls) -> dict[str, Any]:
+        """Export strict JSON schema for `agy --json-schema` enforcement."""
+        raw = deepcopy(cls.model_json_schema())
+        return _enforce_strict_object_schema(raw)
+
+
+class CodingIterationRecord(BaseModel):
+    """Immutable receipt of one Stage 3 isolated Git worktree coding pass."""
+
+    session_id: str
+    iteration_num: int
+    blueprint_version: int = 1
+    coder_model: str
+    coder_effort: str = "max"
+    route_name: str = ""
+    base_url: str = ""
+    remote_session_id: str | None = None
+    worktree_dir: str = ""
+    branch_name: str = ""
+    changed_files: list[str] = Field(default_factory=list)
+    diff_text: str = ""
+    coder_summary: str = ""
+    static_check_passed: bool = True
+    static_check_output: str = ""
+    elapsed_sec: float = 0.0
+    usage: TokenUsage = Field(default_factory=TokenUsage)
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+class RiskVerificationItem(BaseModel):
+    """Verification status of one Stage 1 residual boundary risk during Stage 4 QA."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    risk_summary: str
+    verified: bool
+    evidence: str
+
+
+class QAVerdict(BaseModel):
+    """Stage 4 Adversarial QA structured verdict issued by GPT-6.3 Astra (Max)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    verdict: QAVerdictType
+    summary: str
+    test_commands_run: list[str] = Field(default_factory=list)
+    all_tests_passed: bool
+    test_output_excerpt: str
+    added_test_files: list[str] = Field(default_factory=list)
+    defect_details: list[str] = Field(default_factory=list)
+    fix_instructions: str = ""
+    risk_verifications: list[RiskVerificationItem] = Field(default_factory=list)
+
+    @classmethod
+    def strict_json_schema(cls) -> dict[str, Any]:
+        """Export strict JSON schema for `codex --output-schema` enforcement."""
+        raw = deepcopy(cls.model_json_schema())
+        return _enforce_strict_object_schema(raw)
+
+
+class QAIterationRecord(BaseModel):
+    """Persisted Stage 4 QA verification pass including src/ immutability and anti-mock checks."""
+
+    session_id: str
+    iteration_num: int
+    qa_model: str
+    qa_effort: str = "max"
+    verdict: QAVerdict
+    src_tamper_detected: bool = False
+    tampered_files_reverted: list[str] = Field(default_factory=list)
+    mock_cheat_flags: list[str] = Field(default_factory=list)
+    elapsed_sec: float = 0.0
+    usage: TokenUsage = Field(default_factory=TokenUsage)
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+class ForgeRunRecord(BaseModel):
+    """Complete 4-stage Forge development pipeline state attached to a SessionTrace."""
+
+    session_id: str
+    enabled: bool = True
+    current_stage: PipelineStage = PipelineStage.STAGE1_COUNCIL
+    architect_model: str = "gemini-4-neon"
+    architect_effort: str = "xhigh"
+    coder_model: str = "deepseek-flash"
+    coder_effort: str = "max"
+    qa_model: str = "gpt-6.3-astra"
+    qa_effort: str = "max"
+    max_fix_loops: int = 3
+    pause_on_pareto: bool = False
+    worktree_dir: str = ""
+    branch_name: str = ""
+    blueprint_versions: list[ImplementationBlueprint] = Field(default_factory=list)
+    coding_iterations: list[CodingIterationRecord] = Field(default_factory=list)
+    qa_iterations: list[QAIterationRecord] = Field(default_factory=list)
+    final_diff: str = ""
+    applied_to_workspace: bool = False
+    applied_at: str | None = None
 
 
 class SessionTrace(BaseModel):
@@ -345,3 +519,4 @@ class SessionTrace(BaseModel):
     draft_diffs: list[DraftDiff] = Field(default_factory=list)
     outcome: ConvergenceOutcome | None = None
     final_markdown: str = ""
+    forge: ForgeRunRecord | None = None

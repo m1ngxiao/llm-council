@@ -20,8 +20,10 @@ from typing import Any
 from council.config import SeatConfig
 from council.schemas import (
     Ballot,
+    ImplementationBlueprint,
     InitialProposal,
     ProbeAuditResult,
+    QAVerdict,
     TokenUsage,
 )
 
@@ -198,6 +200,8 @@ async def _run_process(
     env: Mapping[str, str] | None = None,
     on_stdout_line: Callable[[str], Any] | None = None,
     on_stderr_line: Callable[[str], Any] | None = None,
+    *,
+    idle_timeout_sec: float | None = None,
 ) -> Any:
     """Run a managed subprocess via council.process_utils when available, else fallback."""
     run_managed: Callable[..., Awaitable[Any]] | None = None
@@ -215,14 +219,22 @@ async def _run_process(
         merged_env.update(env)
 
     if run_managed is not None:
-        return await run_managed(
-            argv,
-            cwd=cwd,
-            timeout_sec=timeout_sec,
-            env=merged_env,
-            on_stdout_line=on_stdout_line,
-            on_stderr_line=on_stderr_line,
-        )
+        kwargs: dict[str, Any] = {
+            "cwd": cwd,
+            "timeout_sec": timeout_sec,
+            "env": merged_env,
+            "on_stdout_line": on_stdout_line,
+            "on_stderr_line": on_stderr_line,
+        }
+        try:
+            sig = inspect.signature(run_managed)
+            if "idle_timeout_sec" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                kwargs["idle_timeout_sec"] = idle_timeout_sec
+        except (TypeError, ValueError):
+            pass
+        return await run_managed(argv, **kwargs)
 
     return await _run_process_fallback(
         argv,
@@ -453,3 +465,28 @@ class SeatProvider(ABC):
         heartbeat: HeartbeatCallback | None = None,
     ) -> tuple[dict[str, Any], TokenUsage]:
         """Write and execute an empirical benchmark/probe script inside sandbox_dir."""
+
+    async def compile_blueprint(
+        self,
+        prompt: str,
+        workspace_dir: Path,
+        heartbeat: HeartbeatCallback | None = None,
+    ) -> tuple[ImplementationBlueprint, TokenUsage]:
+        """Compile an ADR consensus document into a strict Stage 2 ImplementationBlueprint."""
+        text, usage = await self.synthesize_draft(prompt, workspace_dir, heartbeat=heartbeat)
+        blueprint = ImplementationBlueprint.model_validate(extract_json_dict(text))
+        return blueprint, usage
+
+    async def run_adversarial_qa(
+        self,
+        prompt: str,
+        worktree_dir: Path,
+        heartbeat: HeartbeatCallback | None = None,
+        *,
+        use_remote_session: bool = False,
+    ) -> tuple[QAVerdict, TokenUsage]:
+        """Execute Stage 4 adversarial QA verification inside an isolated Git worktree."""
+        _ = use_remote_session
+        text, usage = await self.synthesize_draft(prompt, worktree_dir, heartbeat=heartbeat)
+        verdict = QAVerdict.model_validate(extract_json_dict(text))
+        return verdict, usage

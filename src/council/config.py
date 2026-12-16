@@ -33,13 +33,115 @@ class SeatConfig(BaseModel):
 
 
 class PresetDefinition(BaseModel):
-    """Named lineup preset with default Pareto tie-breaking bias."""
+    """Named lineup preset with default Pareto tie-breaking bias and optional seat overrides."""
 
     name: str
     label: str
     description: str
     seat_ids: list[str]
     pareto_bias: ParetoBias
+    seat_overrides: dict[str, dict[str, Any]] = Field(default_factory=dict)
+
+
+def _validate_env_var_reference(value: str) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError("api_key_env must be a non-empty environment variable name")
+    lowered = cleaned.lower()
+    if lowered.startswith(("sk-", "bearer ", "key-", "ghp_", "aiza", "cfat_", "eyj", "aq.")):
+        raise ValueError(
+            "api_key_env must reference an environment variable name, not a plaintext secret"
+        )
+    return cleaned
+
+
+class DeepSeekRouteConfig(BaseModel):
+    """Multi-route failover endpoint entry for company intranet/tunnel DeepSeek gateway."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    name: str
+    label: str = ""
+    anthropic_base_url: str
+    openai_base_url: str
+    api_key_env: str
+    fallback_api_key_envs: list[str] = Field(default_factory=lambda: ["DEEPSEEK_API_KEY"])
+    priority: int = 1
+
+    @field_validator("api_key_env")
+    @classmethod
+    def validate_route_key_env(cls, value: str) -> str:
+        return _validate_env_var_reference(value)
+
+    @field_validator("fallback_api_key_envs")
+    @classmethod
+    def validate_fallback_envs(cls, values: list[str]) -> list[str]:
+        return [_validate_env_var_reference(v) for v in values if v and v.strip()]
+
+
+DEFAULT_DEEPSEEK_ROUTES: tuple[DeepSeekRouteConfig, ...] = (
+    DeepSeekRouteConfig(
+        name="home-51-tunnel",
+        label="家中 51 SSH 隧道直连 (127.0.0.1:48800)",
+        anthropic_base_url="http://127.0.0.1:48800",
+        openai_base_url="http://127.0.0.1:48800/v1",
+        api_key_env="DEEPSEEK_RELAY_API_KEY",
+        priority=1,
+    ),
+    DeepSeekRouteConfig(
+        name="office-edn-wired",
+        label="公司工位 EDN 有线直连 (10.59.44.9:4001)",
+        anthropic_base_url="http://10.59.44.9:4001",
+        openai_base_url="http://10.59.44.9:4001/v1",
+        api_key_env="DEEPSEEK_INTRANET_API_KEY",
+        priority=2,
+    ),
+    DeepSeekRouteConfig(
+        name="office-cin-wifi",
+        label="公司 CIN WiFi 域名直连 (ssgw.hygon.cn:4001)",
+        anthropic_base_url="http://ssgw.hygon.cn:4001",
+        openai_base_url="http://ssgw.hygon.cn:4001/v1",
+        api_key_env="DEEPSEEK_INTRANET_API_KEY",
+        priority=3,
+    ),
+    DeepSeekRouteConfig(
+        name="public-relay-fallback",
+        label="公网中继备用入口 (intranet.xiaomingwiki.cn)",
+        anthropic_base_url="https://intranet.xiaomingwiki.cn",
+        openai_base_url="https://intranet.xiaomingwiki.cn/v1",
+        api_key_env="DEEPSEEK_RELAY_API_KEY",
+        priority=4,
+    ),
+)
+
+
+SUPPORTED_CODER_MODELS: tuple[str, ...] = (
+    "deepseek-flash",
+    "deepseek-pro",
+    "auto-flash",
+    "auto-pro",
+    "glm",
+    "glm-flash",
+)
+
+
+class ForgePipelineConfig(BaseModel):
+    """Configuration for the 4-stage Forge heterogeneous multi-model development pipeline."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    review_preset: str = "trinity-max"
+    architect_model: str = "gemini-4-neon"
+    architect_effort: str = "xhigh"
+    coder_model: str = "deepseek-flash"
+    coder_effort: str = "max"
+    qa_model: str = "gpt-6.3-astra"
+    qa_effort: str = "max"
+    max_fix_loops: int = Field(default=3, ge=1, le=10)
+    pause_on_pareto: bool = False
+    deepseek_routes: list[DeepSeekRouteConfig] = Field(
+        default_factory=lambda: [r.model_copy(deep=True) for r in DEFAULT_DEEPSEEK_ROUTES]
+    )
 
 
 class HttpProviderConfig(BaseModel):
@@ -57,15 +159,7 @@ class HttpProviderConfig(BaseModel):
     @field_validator("api_key_env")
     @classmethod
     def validate_api_key_env_name(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("api_key_env must be a non-empty environment variable name")
-        lowered = cleaned.lower()
-        if lowered.startswith(("sk-", "bearer ", "key-", "ghp_", "aiza")):
-            raise ValueError(
-                "api_key_env must reference an environment variable name, not a plaintext secret"
-            )
-        return cleaned
+        return _validate_env_var_reference(value)
 
 
 class CouncilConfig(BaseModel):
@@ -76,6 +170,7 @@ class CouncilConfig(BaseModel):
     default_preset: str = "daily-core"
     providers: list[HttpProviderConfig] = Field(default_factory=list)
     custom_seats: list[SeatConfig] = Field(default_factory=list)
+    forge: ForgePipelineConfig = Field(default_factory=ForgePipelineConfig)
 
 
 DEFAULT_SEATS: dict[str, SeatConfig] = {
@@ -164,6 +259,33 @@ PRESETS: dict[str, PresetDefinition] = {
         seat_ids=["neon", "opus", "sol", "astra", "carbon"],
         pareto_bias=ParetoBias.LONG_HORIZON_COHESION,
     ),
+    "trinity-max": PresetDefinition(
+        name="trinity-max",
+        label="三巨头顶配盲审档 (3 席 · Astra Max)",
+        description="Gemini 4 Carbon (High) + GPT-6.3 Astra (Max) + Claude Opus 5.5 (High 统稿)，全顶配三家异构去名盲审。",
+        seat_ids=["carbon", "astra", "opus"],
+        pareto_bias=ParetoBias.LONG_HORIZON_COHESION,
+        seat_overrides={
+            "carbon": {
+                "effort": "high",
+                "is_auditor": True,
+                "role_title": "超长上下文全仓依赖图与跨模块耦合推演席",
+            },
+            "astra": {
+                "display_name": "GPT-6.3 Astra (Max)",
+                "effort": "max",
+                "allow_unsafe_max_effort": True,
+                "is_auditor": True,
+                "role_title": "顶配 Max 底层并发锁、状态机与极端边界审查席",
+            },
+            "opus": {
+                "effort": "high",
+                "is_auditor": True,
+                "is_primary_editor": True,
+                "role_title": "常驻首席匿名统稿执笔官（Editor）+ 安全契约把关席",
+            },
+        },
+    ),
 }
 
 
@@ -189,6 +311,13 @@ def load_config(path: Path | None = None) -> CouncilConfig:
             prov.pop("api_key", None)
             prov.pop("secret", None)
             prov.pop("token", None)
+    forge_raw = raw.get("forge")
+    if isinstance(forge_raw, dict):
+        for route in forge_raw.get("deepseek_routes", []):
+            if isinstance(route, dict):
+                route.pop("api_key", None)
+                route.pop("secret", None)
+                route.pop("token", None)
     return CouncilConfig.model_validate(raw)
 
 
@@ -203,6 +332,8 @@ def save_config(cfg: CouncilConfig, path: Path | None = None) -> Path:
             s.model_dump(mode="json", exclude_none=True) for s in cfg.custom_seats
         ],
     }
+    if cfg.forge != ForgePipelineConfig():
+        payload["forge"] = cfg.forge.model_dump(mode="json", exclude_none=True)
     target.write_text(tomli_w.dumps(payload), encoding="utf-8")
     return target
 
@@ -243,18 +374,43 @@ def resolve_seats(
 
     seats: list[SeatConfig] = []
     seen: set[str] = set()
+    apply_preset_overrides = not bool(custom_seat_ids)
+    shorthand_efforts = {"low", "medium", "high", "xhigh", "max"}
+
     for sid in ids:
         sid_clean = sid.strip()
         if not sid_clean:
             continue
+
+        explicit_effort: str | None = None
+        lookup_id = sid_clean
+
+        # Support shorthand aliases like `astra-max`, `neon-xhigh`, or `astra@max`
+        if lookup_id not in catalog:
+            for sep in ("@", "-"):
+                if sep in lookup_id:
+                    base_part, eff_part = lookup_id.rsplit(sep, 1)
+                    if eff_part.lower() in shorthand_efforts and base_part in catalog:
+                        lookup_id = base_part
+                        explicit_effort = eff_part.lower()
+                        break
+
         # A seat and its model alias must never produce two votes.
-        matched = catalog.get(sid_clean)
+        matched = catalog.get(lookup_id)
         if matched is None:
-            matched = next((s for s in catalog.values() if s.model_id == sid_clean), None)
+            matched = next((s for s in catalog.values() if s.model_id == lookup_id), None)
         if matched is None:
             raise ValueError(f"Unknown seat identifier: {sid_clean}")
         if matched.seat_id not in seen:
-            seats.append(matched.model_copy(deep=True))
+            seat_copy = matched.model_copy(deep=True)
+            if apply_preset_overrides and seat_copy.seat_id in preset.seat_overrides:
+                seat_copy = seat_copy.model_copy(update=preset.seat_overrides[seat_copy.seat_id])
+            if explicit_effort is not None:
+                updates: dict[str, Any] = {"effort": explicit_effort}
+                if explicit_effort in {"xhigh", "max"}:
+                    updates["allow_unsafe_max_effort"] = True
+                seat_copy = seat_copy.model_copy(update=updates)
+            seats.append(seat_copy)
             seen.add(matched.seat_id)
 
     if not seats:
@@ -268,6 +424,38 @@ def find_http_provider(cfg: CouncilConfig, provider_name: str) -> HttpProviderCo
         if prov.name == provider_name:
             return prov
     return None
+
+
+def _read_windows_user_env(var_name: str) -> str:
+    """Read a persisted HKCU\\Environment variable on Windows even before parent shells restart."""
+    if os.name != "nt" or "PYTEST_CURRENT_TEST" in os.environ:
+        return ""
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as reg_key:
+            val, _ = winreg.QueryValueEx(reg_key, var_name)
+            return str(val).strip() if val else ""
+    except OSError:
+        return ""
+
+
+def resolve_route_secret(route: DeepSeekRouteConfig, env: Any = None) -> tuple[str, str]:
+    """Return `(resolved_env_name, secret_value)` from env (or Windows HKCU\\Environment fallback)."""
+    use_winreg_fallback = env is None or env is os.environ
+    source = os.environ if env is None else env
+    primary = source.get(route.api_key_env, "").strip()
+    if not primary and use_winreg_fallback:
+        primary = _read_windows_user_env(route.api_key_env)
+    if primary:
+        return route.api_key_env, primary
+    for fb in route.fallback_api_key_envs:
+        val = source.get(fb, "").strip()
+        if not val and use_winreg_fallback:
+            val = _read_windows_user_env(fb)
+        if val:
+            return fb, val
+    return route.api_key_env, ""
 
 
 def to_sanitized_dict(cfg: CouncilConfig) -> dict[str, Any]:
@@ -285,10 +473,39 @@ def to_sanitized_dict(cfg: CouncilConfig) -> dict[str, Any]:
                 "timeout_sec": prov.timeout_sec,
             }
         )
+    routes_public = []
+    for route in cfg.forge.deepseek_routes:
+        resolved_env, secret_val = resolve_route_secret(route)
+        routes_public.append(
+            {
+                "name": route.name,
+                "label": route.label,
+                "anthropic_base_url": route.anthropic_base_url,
+                "openai_base_url": route.openai_base_url,
+                "api_key_env": route.api_key_env,
+                "resolved_key_env": resolved_env,
+                "api_key_present": bool(secret_val),
+                "priority": route.priority,
+            }
+        )
+    forge_public = {
+        "review_preset": cfg.forge.review_preset,
+        "architect_model": cfg.forge.architect_model,
+        "architect_effort": cfg.forge.architect_effort,
+        "coder_model": cfg.forge.coder_model,
+        "coder_effort": cfg.forge.coder_effort,
+        "supported_coder_models": list(SUPPORTED_CODER_MODELS),
+        "qa_model": cfg.forge.qa_model,
+        "qa_effort": cfg.forge.qa_effort,
+        "max_fix_loops": cfg.forge.max_fix_loops,
+        "pause_on_pareto": cfg.forge.pause_on_pareto,
+        "deepseek_routes": routes_public,
+    }
     return {
         "default_preset": cfg.default_preset,
         "providers": providers_public,
         "custom_seats": [s.model_dump(mode="json") for s in cfg.custom_seats],
+        "forge": forge_public,
         "presets": {k: v.model_dump(mode="json") for k, v in PRESETS.items()},
         "default_seats": {k: v.model_dump(mode="json") for k, v in DEFAULT_SEATS.items()},
         "seat_catalog": {k: v.model_dump(mode="json") for k, v in get_all_seat_catalog(cfg).items()},

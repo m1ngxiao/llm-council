@@ -2369,7 +2369,10 @@
       <!-- Pareto Fork Showdown Card (Conditional when outcome_type === PARETO_FORK) -->
       <section id="pareto-section" class="pareto-panel hidden" aria-label="帕累托路线实测对决与一键拍板卡"></section>
 
-      <!-- 4 Main Workspace Views -->
+      <!-- 4-Stage Forge Pipeline Status Rail (Conditional when trace.forge is present) -->
+      <section id="forge-rail-section" class="ledger-panel hidden" style="margin-bottom:18px;" aria-label="四阶段异构研发流水线状态轨"></section>
+
+      <!-- Main Workspace Views -->
       <section class="workspace-shell" aria-label="战情室主工作区">
         <div class="tab-rail" role="tablist" aria-label="战情室视图切换">
           <button id="tab-btn-audit" class="tab-btn is-active" role="tab" aria-selected="true" aria-controls="panel-audit" data-tab="audit" type="button">
@@ -2386,6 +2389,10 @@
           </button>
           <button id="tab-btn-final" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-final" data-tab="final" type="button">
             终版共识方案（ADR 格式）与配额缓存账本
+          </button>
+          <button id="tab-btn-forge" class="tab-btn hidden" role="tab" aria-selected="false" aria-controls="panel-forge" data-tab="forge" type="button">
+            四阶段研发交付（施工图 · 代码 Diff · 对抗验收）
+            <span id="tab-count-forge" class="tab-count">0</span>
           </button>
         </div>
 
@@ -2480,6 +2487,11 @@
             </div>
           </div>
         </div>
+
+        <!-- Tab 5: 4-Stage Forge Delivery (Blueprint + Worktree Diff + Astra Max QA) -->
+        <div id="panel-forge" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-forge">
+          <div id="forge-delivery-container" style="display:flex; flex-direction:column; gap:18px;"></div>
+        </div>
       </section>
     </div>
   </main>
@@ -2504,7 +2516,37 @@
         </div>
 
         <div class="form-field">
-          <label class="form-label" for="input-question">架构方案命题 (question)</label>
+          <label class="form-label" for="input-run-mode">执行模式 (mode)</label>
+          <select id="input-run-mode" class="form-select mono">
+            <option value="forge">forge · 四阶段全顶配异构研发闭环 (盲审 → Neon 施工图 → DeepSeek 编码 → Astra Max 测试)</option>
+            <option value="review">review · 仅执行 Stage 1 多模型架构盲审 (输出 ADR 文档)</option>
+          </select>
+        </div>
+
+        <div id="forge-launch-options" style="display:flex; flex-direction:column; gap:10px; padding:10px 12px; background:var(--slate-well); border:1px solid var(--hairline); border-radius:var(--r-sm);">
+          <div style="display:flex; gap:12px; flex-wrap:wrap; align-items:center;">
+            <div class="form-field" style="flex:1; min-width:180px;">
+              <label class="form-label" for="input-coder-model">Stage 3 网关编码模型 (--coder-model)</label>
+              <select id="input-coder-model" class="form-select mono">
+                <option value="deepseek-flash">deepseek-flash (DeepSeek-V4.1-Flash Max · 默认高吞吐)</option>
+                <option value="deepseek-pro">deepseek-pro (DeepSeek Pro · 超复杂模块)</option>
+                <option value="auto-flash">auto-flash</option>
+                <option value="auto-pro">auto-pro</option>
+              </select>
+            </div>
+            <div class="form-field" style="width:120px;">
+              <label class="form-label" for="input-max-fix-loops">最大热修轮数</label>
+              <input id="input-max-fix-loops" type="number" class="form-input mono" value="3" min="1" max="8">
+            </div>
+          </div>
+          <label class="switch-label" style="font-size:0.81rem;">
+            <input id="input-pause-on-pareto" type="checkbox" class="switch-input">
+            <span>遇到帕累托双路线分歧时暂停，等待人工拍板后再进入编码 (--pause-on-pareto)</span>
+          </label>
+        </div>
+
+        <div class="form-field">
+          <label class="form-label" for="input-question">研发任务或架构命题 (question)</label>
           <textarea id="input-question" class="form-textarea" placeholder="例如：高并发本地状态存储应采用 SQLite WAL 还是分段 JSONL 文件锁？给出并发事务、崩溃恢复与 WSL2 跨盘兼容方案。" required></textarea>
         </div>
 
@@ -2546,6 +2588,7 @@
         <div class="form-field">
           <label class="form-label" for="cfg-default-preset">默认出场预设 (default_preset)</label>
           <select id="cfg-default-preset" class="form-select mono">
+            <option value="trinity-max">trinity-max (三巨头顶配盲审档 · Carbon High + Astra Max + Opus High)</option>
             <option value="daily-core">daily-core (日常核心档 · 3 席)</option>
             <option value="deep-systems">deep-systems (底层攻坚档 · 4 席)</option>
             <option value="architecture-5">architecture-5 (满贯架构档 · 5 席)</option>
@@ -2603,13 +2646,21 @@
       var GREEK_NAMES = ['Alpha', 'Beta', 'Gamma', 'Delta', 'Epsilon', 'Zeta', 'Eta', 'Theta'];
 
       var STATUS_META = {
-        RUNNING: { label: '审议运行中', cls: 'seal-cobalt' },
+        RUNNING: { label: '流水线运行中', cls: 'seal-cobalt' },
         CONVERGED_UNANIMOUS: { label: '全票收敛', cls: 'seal-verdigris' },
         CONVERGED_ROUGH_CONSENSUS: { label: '粗略共识收敛', cls: 'seal-indigo' },
         CONVERGED_PARETO_FORK: { label: '帕累托双轨封板', cls: 'seal-amber' },
         MAX_ROUNDS_REACHED: { label: '达最大轮次上限', cls: 'seal-amber' },
         PAUSED_QUORUM_FAILURE: { label: '法定人数不足暂停', cls: 'seal-crimson' },
+        PAUSED_PARETO_APPROVAL: { label: '待人工拍板帕累托路线', cls: 'seal-amber' },
+        FORGE_COMPLETED: { label: '四阶段研发验收通过', cls: 'seal-verdigris' },
         FAILED: { label: '执行异常中断', cls: 'seal-crimson' }
+      };
+
+      var FORGE_EXEC_SEAT_IDS = {
+        forge_architect: true,
+        deepseek_coder: true,
+        forge_qa: true
       };
 
       var OUTCOME_META = {
@@ -2644,6 +2695,16 @@
         'branch_adopted',
         'quorum_paused',
         'session_completed',
+        'forge_stage_started',
+        'blueprint_compiled',
+        'coding_iteration_started',
+        'coding_iteration_completed',
+        'qa_iteration_started',
+        'qa_tamper_reverted',
+        'qa_verdict_submitted',
+        'forge_paused_pareto',
+        'forge_completed',
+        'forge_applied',
         'error'
       ];
 
@@ -2669,7 +2730,7 @@
         diffCompactContext: false,
         drawerOpen: false,
         drawerTab: 'launch',
-        selectedPreset: 'daily-core',
+        selectedPreset: 'trinity-max',
         selectedCustomSeats: [],
         configData: null,
         draftProviders: [],
@@ -2689,6 +2750,7 @@
           'empty-btn-launch', 'trace-workspace', 'session-question', 'session-seals',
           'session-meta-bar', 'quorum-banner', 'hero-matrix-wrap', 'chart-round-badge',
           'convergence-chart-wrap', 'chart-metrics-strip', 'pareto-section',
+          'forge-rail-section', 'tab-btn-forge', 'tab-count-forge', 'forge-delivery-container',
           'tab-count-audit', 'tab-count-probes', 'tab-count-diffs',
           'toggle-blind-mode', 'toggle-blocks-only', 'audit-visible-stat',
           'btn-reset-audit-filters', 'rail-rounds', 'rail-seats', 'audit-stream',
@@ -2697,7 +2759,9 @@
           'token-cache-headline', 'token-ledger-wrap', 'outcome-risks-panel',
           'outcome-risks-body', 'drawer-backdrop', 'control-drawer', 'btn-close-drawer',
           'drawer-panel-launch', 'drawer-panel-config', 'drawer-panel-doctor',
-          'launch-offline-notice', 'input-question', 'input-workspace', 'preset-pills',
+          'launch-offline-notice', 'input-run-mode', 'forge-launch-options',
+          'input-coder-model', 'input-max-fix-loops', 'input-pause-on-pareto',
+          'input-question', 'input-workspace', 'preset-pills',
           'custom-seats-chips', 'input-custom-seats-extra', 'input-max-rounds',
           'launch-error-box', 'btn-submit-session', 'cfg-default-preset',
           'btn-add-provider', 'providers-editor-list', 'config-error-box',
@@ -3016,15 +3080,17 @@
           draft_versions: Array.isArray(raw.draft_versions) ? raw.draft_versions : [],
           draft_diffs: Array.isArray(raw.draft_diffs) ? raw.draft_diffs : [],
           outcome: raw.outcome || null,
-          final_markdown: raw.final_markdown || (raw.outcome && raw.outcome.final_markdown) || ''
+          final_markdown: raw.final_markdown || (raw.outcome && raw.outcome.final_markdown) || '',
+          forge: raw.forge || null
         };
       }
 
-      function getOrderedSeats(trace) {
+      function getOrderedSeats(trace, includeForgeActors) {
         var map = {};
         var order = [];
         function ensure(seatId, patch) {
           if (!seatId) return;
+          if (!includeForgeActors && FORGE_EXEC_SEAT_IDS[seatId]) return;
           if (!map[seatId]) {
             var fb = FALLBACK_SEATS[seatId] || {};
             map[seatId] = {
@@ -3418,6 +3484,7 @@
         renderHeroMatrix(state.trace);
         renderConvergenceChart(state.trace);
         renderParetoShowdown(state.trace);
+        renderForgeRailAndTab(state.trace);
         renderAuditTab(state.trace);
         renderProbesTab(state.trace);
         renderDiffsTab(state.trace);
@@ -3429,6 +3496,15 @@
         el['tab-count-audit'].textContent = String((trace.proposals || []).length + (trace.ballots || []).length);
         el['tab-count-probes'].textContent = String((trace.probes || []).length);
         el['tab-count-diffs'].textContent = String((trace.draft_versions || []).length);
+        if (el['tab-count-forge']) {
+          var fCount = 0;
+          if (trace.forge) {
+            fCount = (trace.forge.blueprint_versions || []).length +
+              (trace.forge.coding_iterations || []).length +
+              (trace.forge.qa_iterations || []).length;
+          }
+          el['tab-count-forge'].textContent = String(fCount);
+        }
       }
 
       function renderSessionHeader(trace) {
@@ -3787,6 +3863,226 @@
             renderBranchCol(outcome.branch_a, '路线 A') +
             renderBranchCol(outcome.branch_b, '路线 B') +
           '</div>';
+      }
+
+      function renderForgeRailAndTab(trace) {
+        var forge = trace && trace.forge;
+        var railEl = el['forge-rail-section'];
+        var tabBtn = el['tab-btn-forge'];
+        var tabBody = el['forge-delivery-container'];
+        if (!railEl || !tabBtn || !tabBody) return;
+
+        if (!forge) {
+          railEl.classList.add('hidden');
+          tabBtn.classList.add('hidden');
+          tabBody.innerHTML = '';
+          if (state.activeTab === 'forge') {
+            switchMainTab('audit');
+          }
+          return;
+        }
+
+        railEl.classList.remove('hidden');
+        tabBtn.classList.remove('hidden');
+
+        var curStage = forge.current_stage || 'STAGE1_COUNCIL';
+        var stageOrder = ['STAGE1_COUNCIL', 'STAGE2_BLUEPRINT', 'STAGE3_CODING', 'STAGE4_QA', 'COMPLETED'];
+        var curIdx = stageOrder.indexOf(curStage);
+        if (curStage === 'PAUSED_PARETO') curIdx = 0;
+
+        var stagesMeta = [
+          { key: 'STAGE1_COUNCIL', idx: 0, title: 'Stage 1 · 三巨头盲审', sub: 'Carbon High + Astra Max + Opus High' },
+          { key: 'STAGE2_BLUEPRINT', idx: 1, title: 'Stage 2 · 施工图编译', sub: (forge.architect_model || 'gemini-4-neon') + ' (' + (forge.architect_effort || 'xhigh') + ')' },
+          { key: 'STAGE3_CODING', idx: 2, title: 'Stage 3 · 沙箱高吞吐编码', sub: (forge.coder_model || 'deepseek-flash') + ' (' + (forge.coder_effort || 'max') + ')' },
+          { key: 'STAGE4_QA', idx: 3, title: 'Stage 4 · 测改分离对抗验收', sub: (forge.qa_model || 'gpt-6.3-astra') + ' (' + (forge.qa_effort || 'max') + ')' }
+        ];
+
+        var stepCards = stagesMeta.map(function (st) {
+          var isDone = curStage === 'COMPLETED' || (curIdx > st.idx);
+          var isActive = curStage === st.key || (st.idx === 0 && curStage === 'PAUSED_PARETO');
+          var badgeCls = isDone ? 'seal-verdigris' : (isActive ? 'seal-cobalt' : '');
+          var badgeText = isDone ? '已完成' : (isActive ? '执行中' : '待执行');
+          if (curStage === 'FAILED' && st.idx === Math.max(0, curIdx)) {
+            badgeCls = 'seal-crimson';
+            badgeText = '未通过';
+          }
+          return (
+            '<div style="flex:1; min-width:200px; padding:10px 12px; border:1px solid var(--hairline); border-radius:var(--r-sm); background:' +
+            (isActive ? 'var(--cobalt-tint)' : 'var(--sheet)') + ';">' +
+              '<div style="display:flex; justify-content:space-between; align-items:center; gap:6px;">' +
+                '<strong style="font-size:0.84rem;">' + escapeHtml(st.title) + '</strong>' +
+                '<span class="seal ' + badgeCls + '" style="font-size:0.71rem;">' + escapeHtml(badgeText) + '</span>' +
+              '</div>' +
+              '<div class="mono" style="font-size:0.74rem; color:var(--ink-secondary); margin-top:4px;">' + escapeHtml(st.sub) + '</div>' +
+            '</div>'
+          );
+        }).join('');
+
+        var actionRight = '';
+        if (curStage === 'COMPLETED') {
+          if (forge.applied_to_workspace) {
+            actionRight = '<span class="seal seal-verdigris">已合入工作区 (' + escapeHtml(formatTime(forge.applied_at)) + ')</span>';
+          } else if (state.bootMode === 'live' && state.viewSource === 'live') {
+            actionRight = '<button type="button" class="btn btn-sm btn-verdigris" data-apply-forge="1">一键合入主工作区</button>';
+          } else {
+            actionRight = '<span class="mono" style="font-size:0.76rem; color:var(--verdigris);">council apply ' + escapeHtml(trace.session_id) + '</span>';
+          }
+        }
+
+        railEl.innerHTML =
+          '<div class="ledger-panel-head">' +
+            '<div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">' +
+              '<h2 class="ledger-panel-title">四阶段异构研发流水线</h2>' +
+              (forge.branch_name ? '<span class="seal mono">隔离分支: ' + escapeHtml(forge.branch_name) + '</span>' : '') +
+            '</div>' +
+            '<div style="display:flex; align-items:center; gap:8px;">' +
+              '<button type="button" class="btn btn-sm" data-switch-tab="forge">查看施工图 / Diff / 测试回执</button>' +
+              actionRight +
+            '</div>' +
+          '</div>' +
+          '<div style="padding:12px 16px; display:flex; gap:10px; flex-wrap:wrap;">' + stepCards + '</div>';
+
+        var sectionsHtml = [];
+
+        /* Section A: Stage 2 Blueprint */
+        var bps = forge.blueprint_versions || [];
+        if (bps.length > 0) {
+          var latestBp = bps[bps.length - 1];
+          var bpJsonKey = registerCopyPayload(JSON.stringify(latestBp, null, 2));
+          var filesRows = (latestBp.target_files || []).map(function (tf) {
+            var sigs = (tf.interface_signatures || []).join('\n');
+            return (
+              '<div class="structured-section" style="margin-top:8px;">' +
+                '<div class="section-subhead">' +
+                  '<span class="mono"><strong>' + escapeHtml(tf.path) + '</strong> (' + escapeHtml(tf.action) + ')</span>' +
+                '</div>' +
+                '<div style="font-size:0.84rem; margin-bottom:4px;">' + escapeHtml(tf.purpose) + '</div>' +
+                (sigs ? '<pre class="patch-pre mono" style="margin:4px 0;">' + escapeHtml(sigs) + '</pre>' : '') +
+                '<div style="font-size:0.8rem; color:var(--ink-secondary);">' + escapeHtml(tf.step_by_step_instructions) + '</div>' +
+              '</div>'
+            );
+          }).join('');
+
+          sectionsHtml.push(
+            '<div class="ledger-panel">' +
+              '<div class="ledger-panel-head">' +
+                '<h2 class="ledger-panel-title">Stage 2 · 代码施工图强契约 (v' + bps.length + ' · ' + escapeHtml(latestBp.blueprint_title || '') + ')</h2>' +
+                '<button type="button" class="btn btn-sm" data-copy-id="' + bpJsonKey + '">复制 Blueprint JSON</button>' +
+              '</div>' +
+              '<div style="padding:14px 16px;">' +
+                '<div class="prose" style="font-size:0.88rem; margin-bottom:10px;">' + escapeHtml(latestBp.architecture_summary || '') + '</div>' +
+                filesRows +
+              '</div>' +
+            '</div>'
+          );
+        }
+
+        /* Section B: Stage 4 Adversarial QA Receipts */
+        var qas = forge.qa_iterations || [];
+        if (qas.length > 0) {
+          var qaCards = qas.map(function (qa) {
+            var v = qa.verdict || {};
+            var vType = v.verdict || 'FAIL_IMPLEMENTATION_BUG';
+            var vCls = vType === 'PASS' ? 'seal-verdigris' : 'seal-crimson';
+            var tamperBadge = qa.src_tamper_detected
+              ? '<span class="seal seal-crimson">拦截越权篡改并回滚: ' + escapeHtml((qa.tampered_files_reverted || []).join(', ')) + '</span>'
+              : '<span class="seal seal-verdigris">测改分离锁校验通过 (src/ 零篡改)</span>';
+
+            var riskRows = (v.risk_verifications || []).map(function (rv) {
+              return '<tr><td>' + escapeHtml(rv.risk_summary) + '</td><td><span class="seal ' +
+                (rv.verified ? 'seal-verdigris' : 'seal-amber') + '">' + (rv.verified ? 'PASS' : 'PENDING') +
+                '</span></td><td>' + escapeHtml(rv.evidence) + '</td></tr>';
+            }).join('');
+
+            return (
+              '<div class="structured-section" style="margin-bottom:10px;">' +
+                '<div class="section-subhead" style="flex-wrap:wrap; gap:8px;">' +
+                  '<span>第 ' + qa.iteration_num + ' 轮对抗验收 · <span class="mono">' + escapeHtml(qa.qa_model + ' (' + qa.qa_effort + ')') + '</span></span>' +
+                  '<span style="display:flex; gap:6px; flex-wrap:wrap;">' + tamperBadge + '<span class="seal ' + vCls + '">' + escapeHtml(vType) + '</span></span>' +
+                '</div>' +
+                '<div style="font-size:0.86rem; margin-bottom:8px;">' + escapeHtml(v.summary || '') + '</div>' +
+                (v.test_output_excerpt
+                  ? '<pre style="background:var(--terminal-bg); color:var(--terminal-ink); padding:12px; border-radius:var(--r-sm); overflow-x:auto; font-size:0.78rem;" class="mono">' +
+                    escapeHtml(v.test_output_excerpt) + '</pre>'
+                  : '') +
+                (riskRows
+                  ? '<div class="matrix-scroll" style="margin-top:8px;"><table class="ledger-table"><thead><tr><th>残余风险项</th><th>状态</th><th>实测证据</th></tr></thead><tbody>' +
+                    riskRows + '</tbody></table></div>'
+                  : '') +
+              '</div>'
+            );
+          }).join('');
+
+          sectionsHtml.push(
+            '<div class="ledger-panel">' +
+              '<div class="ledger-panel-head"><h2 class="ledger-panel-title">Stage 4 · GPT-6.3 Astra Max 对抗测试与风险核销回执</h2></div>' +
+              '<div style="padding:14px 16px;">' + qaCards + '</div>' +
+            '</div>'
+          );
+        }
+
+        /* Section C: Stage 3 Worktree Coding & Unified Diff */
+        var codings = forge.coding_iterations || [];
+        var finalDiff = forge.final_diff || (codings.length ? codings[codings.length - 1].diff_text : '');
+        if (codings.length > 0 || finalDiff) {
+          var diffCopyKey = registerCopyPayload(finalDiff || '');
+          var iterList = codings.map(function (c) {
+            return '<div style="font-size:0.82rem; padding:6px 0; border-bottom:1px solid var(--hairline);">' +
+              '<strong>Iteration ' + c.iteration_num + '</strong> · <span class="mono">' + escapeHtml(c.coder_model) +
+              ' @ ' + escapeHtml(c.route_name || 'route') + '</span> · 静态检查: <span class="seal ' +
+              (c.static_check_passed ? 'seal-verdigris' : 'seal-amber') + '">' + (c.static_check_passed ? 'OK' : 'WARN') + '</span>' +
+              '<div style="color:var(--ink-secondary); margin-top:2px;">' + escapeHtml(c.coder_summary || '') + '</div>' +
+            '</div>';
+          }).join('');
+
+          sectionsHtml.push(
+            '<div class="ledger-panel">' +
+              '<div class="ledger-panel-head">' +
+                '<h2 class="ledger-panel-title">Stage 3 · 隔离工作树编码记录与终版 Diff</h2>' +
+                (finalDiff ? '<button type="button" class="btn btn-sm" data-copy-id="' + diffCopyKey + '">复制 implementation.diff</button>' : '') +
+              '</div>' +
+              '<div style="padding:14px 16px;">' +
+                iterList +
+                (finalDiff
+                  ? '<pre style="background:var(--terminal-bg); color:var(--terminal-ink); padding:12px; border-radius:var(--r-sm); overflow-x:auto; font-size:0.77rem; margin-top:10px; max-height:520px;" class="mono">' +
+                    escapeHtml(finalDiff) + '</pre>'
+                  : '') +
+              '</div>' +
+            '</div>'
+          );
+        }
+
+        if (sectionsHtml.length === 0) {
+          sectionsHtml.push(
+            '<div class="ledger-panel" style="padding:24px; color:var(--ink-secondary); font-size:0.86rem;">' +
+              '正在等待 Stage 1 三巨头架构会审封板，封板后将自动推进至 Stage 2 施工图编译、Stage 3 沙箱编码与 Stage 4 对抗验收。' +
+            '</div>'
+          );
+        }
+
+        tabBody.innerHTML = sectionsHtml.join('');
+      }
+
+      function handleApplyForge() {
+        if (!state.activeSessionId || state.bootMode !== 'live') return;
+        fetch('/api/sessions/' + encodeURIComponent(state.activeSessionId) + '/apply-forge', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' }
+        })
+          .then(function (r) {
+            return r.json().then(function (body) {
+              if (!r.ok) throw new Error(body.detail || ('HTTP ' + r.status));
+              return body;
+            });
+          })
+          .then(function (res) {
+            var count = (res.applied_files || []).length;
+            showToast('成功将 ' + count + ' 个已验证文件合入主工作区！', 'verdigris');
+            scheduleAuthoritativeRefetch(state.activeSessionId, 100);
+          })
+          .catch(function (err) {
+            showToast('合入工作区失败：' + err.message, 'crimson');
+          });
       }
 
       /* Tab 1: Round-by-Round Audit Stream */
@@ -4463,8 +4759,8 @@
           el['final-branch-badge'].classList.add('hidden');
         }
 
-        /* Token & Hot-Cache Ledger */
-        var seats = getOrderedSeats(trace);
+        /* Token & Hot-Cache Ledger (include Stage 2/3/4 Forge execution models) */
+        var seats = getOrderedSeats(trace, true);
         var totalIn = 0;
         var totalCached = 0;
         var totalOut = 0;
@@ -4914,7 +5210,7 @@
             });
           });
         }
-        ['agy', 'codex'].forEach(function (k) {
+        ['agy', 'codex', 'claude_code'].forEach(function (k) {
           if (data[k] && typeof data[k] === 'object') {
             items.push({
               name: '本机 CLI · ' + k,
@@ -4923,6 +5219,15 @@
             });
           }
         });
+        if (Array.isArray(data.deepseek_routes)) {
+          data.deepseek_routes.forEach(function (rt) {
+            items.push({
+              name: 'DeepSeek 路由 · ' + (rt.name || 'route'),
+              ok: Boolean(rt.available || rt.api_key_present),
+              detail: (rt.anthropic_base_url ? rt.anthropic_base_url + ' · ' : '') + (rt.detail || '')
+            });
+          });
+        }
         var httpList = data.http_providers || data.providers || [];
         if (Array.isArray(httpList)) {
           httpList.forEach(function (hp) {
@@ -5160,10 +5465,73 @@
 
           case 'session_completed':
             state.heartbeatActive = false;
-            state.heartbeatMsg = '审议已封板收敛 · ' + (payload.outcome_type || payload.status || 'COMPLETED');
-            showToast('审议已收敛封板！', 'verdigris');
+            state.heartbeatMsg = '流水线已封板收敛 · ' + (payload.forge_stage || payload.outcome_type || payload.status || 'COMPLETED');
+            showToast('任务已收敛封板！', 'verdigris');
             closeEventSource();
             refreshSessionsList();
+            scheduleAuthoritativeRefetch(sid, 120);
+            break;
+
+          case 'forge_stage_started':
+            state.heartbeatActive = true;
+            state.heartbeatMsg = '进入研发流水线阶段：' + (payload.stage || '');
+            renderModeAndChrome();
+            scheduleAuthoritativeRefetch(sid, 150);
+            break;
+
+          case 'blueprint_compiled':
+            state.heartbeatActive = true;
+            state.heartbeatMsg = 'Stage 2 Neon XHigh 施工图编译完成 (v' + (payload.version_num || 1) + ')';
+            showToast('Stage 2 架构施工图 JSON 已编译完成', 'verdigris');
+            scheduleAuthoritativeRefetch(sid, 150);
+            break;
+
+          case 'coding_iteration_started':
+            state.heartbeatActive = true;
+            state.heartbeatMsg = 'Stage 3 DeepSeek (' + (payload.coder_model || 'deepseek-flash') + ') 正在隔离工作树编码 (第 ' + (payload.iteration_num || 1) + ' 轮)';
+            renderModeAndChrome();
+            break;
+
+          case 'coding_iteration_completed':
+            state.heartbeatActive = true;
+            state.heartbeatMsg = 'Stage 3 第 ' + (payload.iteration_num || 1) + ' 轮编码完成 · 路由=' + (payload.route_name || '');
+            showToast('Stage 3 沙箱编码完成，进入 Astra Max 对抗测试', 'indigo');
+            scheduleAuthoritativeRefetch(sid, 150);
+            break;
+
+          case 'qa_iteration_started':
+            state.heartbeatActive = true;
+            state.heartbeatMsg = 'Stage 4 GPT-6.3 Astra (' + (payload.qa_effort || 'max') + ') 正在编写对抗测试并执行套件 (第 ' + (payload.iteration_num || 1) + ' 轮)';
+            renderModeAndChrome();
+            break;
+
+          case 'qa_tamper_reverted':
+            showToast('测改分离锁拦截：已回滚 QA 对业务源码的越权修改！', 'crimson');
+            scheduleAuthoritativeRefetch(sid, 150);
+            break;
+
+          case 'qa_verdict_submitted':
+            state.heartbeatMsg = 'Stage 4 对抗测试结论：' + (payload.verdict || '');
+            showToast('Stage 4 对抗验收裁决：' + (payload.verdict || ''), payload.verdict === 'PASS' ? 'verdigris' : 'amber');
+            scheduleAuthoritativeRefetch(sid, 150);
+            break;
+
+          case 'forge_paused_pareto':
+            state.heartbeatActive = false;
+            state.heartbeatMsg = payload.message || '等待人工选定帕累托路线后继续编码';
+            showToast('Stage 1 出现帕累托双路线分歧，等待拍板', 'amber');
+            closeEventSource();
+            scheduleAuthoritativeRefetch(sid, 150);
+            break;
+
+          case 'forge_completed':
+            state.heartbeatActive = false;
+            state.heartbeatMsg = '四阶段研发闭环结束 · ' + (payload.status || '');
+            scheduleAuthoritativeRefetch(sid, 120);
+            break;
+
+          case 'forge_applied':
+            showToast('已将验证通过的变更一键合入主工作区！', 'verdigris');
             scheduleAuthoritativeRefetch(sid, 120);
             break;
 
@@ -5432,6 +5800,10 @@
             if (state.trace) renderDiffsTab(state.trace);
             return;
           }
+          if (target.hasAttribute('data-apply-forge')) {
+            handleApplyForge();
+            return;
+          }
         });
 
         /* Compact diff checkbox delegation */
@@ -5460,9 +5832,26 @@
           renderLaunchFormOptions();
         });
 
+        if (el['input-run-mode']) {
+          el['input-run-mode'].addEventListener('change', function () {
+            var isForge = el['input-run-mode'].value === 'forge';
+            if (el['forge-launch-options']) {
+              el['forge-launch-options'].classList.toggle('hidden', !isForge);
+            }
+            if (isForge && state.selectedPreset === 'daily-core' && FALLBACK_PRESETS['trinity-max']) {
+              state.selectedPreset = 'trinity-max';
+              renderLaunchFormOptions();
+            }
+          });
+        }
+
         el['drawer-panel-launch'].addEventListener('submit', function (e) {
           e.preventDefault();
           if (state.bootMode !== 'live') return;
+          var runMode = (el['input-run-mode'] && el['input-run-mode'].value) || 'review';
+          var coderModel = (el['input-coder-model'] && el['input-coder-model'].value) || 'deepseek-flash';
+          var maxFixLoops = (el['input-max-fix-loops'] && Number(el['input-max-fix-loops'].value)) || 3;
+          var pauseOnPareto = Boolean(el['input-pause-on-pareto'] && el['input-pause-on-pareto'].checked);
           var question = el['input-question'].value.trim();
           var workspaceDir = el['input-workspace'].value.trim() || '.';
           var maxRounds = Number(el['input-max-rounds'].value) || 6;
@@ -5471,7 +5860,7 @@
           var customSeats = state.selectedCustomSeats.concat(extraSeats);
 
           if (!question) {
-            el['launch-error-box'].textContent = '请填写具体的架构方案命题。';
+            el['launch-error-box'].textContent = '请填写具体的架构方案命题或研发任务。';
             el['launch-error-box'].classList.remove('hidden');
             return;
           }
@@ -5486,7 +5875,11 @@
               workspace_dir: workspaceDir,
               preset: state.selectedPreset,
               custom_seats: customSeats.length > 0 ? customSeats : null,
-              max_rounds: maxRounds
+              max_rounds: maxRounds,
+              mode: runMode,
+              coder_model: coderModel,
+              max_fix_loops: maxFixLoops,
+              pause_on_pareto: pauseOnPareto
             })
           }).then(function (resp) {
             return resp.json().then(function (body) {
